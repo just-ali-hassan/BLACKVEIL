@@ -17,7 +17,7 @@ BLACKVEIL is designed as a **User-Session Background Daemon** with a strict secu
 
 - **Never a Session-0 Windows Service:** Runs in the user's interactive Windows session so it retains direct access to Windows UI Automation (UIA) trees, `Windows.Graphics.Capture`, WinRT Toast notifications, Windows Credential Manager, and the global `Ctrl + Alt + Esc` hardware kill-switch.
 - **Zero Exposed Native Ports:** `blackveil-driver` communicates exclusively with `blackveild` over anonymous parent-child `stdin`/`stdout` NDJSON JSON-RPC 2.0 pipes—never listening on TCP ports or named pipes.
-- **Fail-Closed Safety Plane:** Every tool call—whether originating from MCP, CLI, or `delegate_task`—flows through one deterministic 10-stage policy and execution pipeline before touching the filesystem, browser, terminal, or desktop.
+- **Fail-Closed Safety Plane:** Every tool call—whether originating from MCP, CLI, or `blackveil_delegate_task`—flows through one deterministic 10-stage policy and execution pipeline before touching the filesystem, browser, terminal, or desktop.
 - **Clean Cross-Platform Boundary:** All OS-specific code lives behind 8 Rust traits in `drivers/common/`, enabling future `drivers/macos/` and `drivers/linux/` drop-in replacements without rewriting the core orchestrator.
 
 ```mermaid
@@ -216,7 +216,7 @@ flowchart TD
 
 ### Phase B — Atomic Execution Transaction & Guaranteed `finally`
 7. **File Lease Lock & Pre-Mutation Snapshot:** Acquire daemon-enforced file/glob lease locks (shared read / exclusive write; fast-fail with structured `LOCK_CONFLICT`). For all mutating actions (Tier 2 and mutating Tier 3), capture the pre-change shadow-copy snapshot into `~/.blackveil/snapshots/<trace_short_id>/<span_short_id>/` *while holding the exclusive lock* to eliminate snapshot-to-write races.
-8. **Executor Dispatch:** Route the approved, locked call to the concrete executor (Scoped FS, Rust Job Object shell/CLI, Playwright/CDP, Rust UIA/OCR/gated `SendInput`, `brain.db`, or `delegate_task`) with per-task timeout and 90 s idle watchdog.
+8. **Executor Dispatch:** Route the approved, locked call to the concrete executor (Scoped FS, Rust Job Object shell/CLI, Playwright/CDP, Rust UIA/OCR/gated `SendInput`, `brain.db`, or `blackveil_delegate_task`) with per-task timeout and 90 s idle watchdog.
 9. **Output Sanitization & Provenance Tagging:** Run the synchronous **Secret Redaction Filter** across outputs/errors, and wrap external DOM, OCR, shell, and untrusted file payloads in explicit untrusted-data provenance markers.
 10. **Guaranteed `finally` (Audit Commit, Budget Settle, Broadcast & Lock Release):** Runs unconditionally for succeeded, denied, blocked, and timed-out calls:
     - Commit the redacted span/action log to `brain.db` and settle actual token/USD spend.
@@ -304,6 +304,7 @@ Default location `%USERPROFILE%\.blackveil\` (overrideable via `BLACKVEIL_HOME`)
 ├── snapshots/                # Tier-2 shadow-copy archives (<trace_short_id>/<span_short_id>/)
 ├── worktrees/                # Out-of-repo Git worktrees (<ws_hash_10>/<span_short_id>/)
 ├── browser-profile/          # Isolated BLACKVEIL Chromium/Edge CDP profile
+├── backups/                  # Pre-migration, manual, and corrupt.<ts> SQLite backups (owner-only NTFS ACL)
 ├── logs/                     # Rotating redacted JSONL daemon & driver logs (14 days / 100 MB cap)
 └── tmp/                      # Ephemeral owner-ACL PNG captures for opt-in VLM (swept on boot)
 ```

@@ -129,7 +129,7 @@ Color strictly communicates operational state—never decoration:
 - **Action Bar:**
   - Left: `Deny` (`D`) + `Deny with note` (`Shift+D`, expands inline single-line feedback input sent back to the agent).
   - Right: `Approve Once` (`Ctrl+Shift+Enter`, 350 ms arming delay) + `Approve for This Trace` with immutable scope pill (`trace_8f2a · npm install · workspace`).
-  - **Scope Safety Invariant:** `Approve for This Trace` is hidden/disabled on **Irreversible** actions, `CURSOR_HANDOFF`, and `CLOUD_VLM_UPLOAD` (strictly `Approve Once` only).
+  - **Scope Safety Invariant:** `Approve for This Trace` is hidden/disabled on **Irreversible** actions, `CURSOR_HANDOFF`, `CLOUD_VLM_UPLOAD`, `LIVE_BROWSER_ATTACH`, and `UNTRUSTED`-tainted spans (strictly `Approve Once` only).
 - **Motion & Toast Deep-Link (`/?approval=<id>`):** Cards animate via `AnimatePresence` (`opacity` + `translateY(-4px)`, `160 ms`), resolving into a 1-line outcome receipt in the Live Activity Stream. Deep-linking from a Windows Toast scrolls the target card into view, focuses it, and flashes its `1px` border once (`#5E9BFF` → `#2E3747`, `200 ms`). If already timed out or resolved, shows a dismissible notice (`"Approval <id> expired <time> ago — auto-denied fail-closed"`) with a direct `Inspect Trace` link.
 
 ### 4.2 Cursor Handoff Lock State (Gated Tier-3 Foreground `SendInput`)
@@ -213,5 +213,5 @@ Imported verbatim by `@blackveil/cli`, `blackveild` (WinRT Toast copy), and `web
 | **Daemon & Safety Modes** | `ACTIVE` · `SAFE / MEMORY-ONLY` · `AGENT CONTROLLING INPUT` · `PANIC HALT ACTIVE` |
 | **Agent Health States** | `HEALTHY` · `DEGRADED` · `OFFLINE` · `LOCAL-ONLY` |
 | **Approval Outcomes** | `PENDING` · `APPROVED ONCE` · `APPROVED FOR TRACE` · `DENIED` · `EXPIRED` · `REVOKED BY KILL-SWITCH` |
-| **Guard / Block Codes** | `BLACKLIST_DENIED` · `LOOP_BLOCKED` · `DEPTH_CAP` · `BUDGET_CAP` · `IDLE_TIMEOUT` · `LOCK_CONFLICT` · `UIPI_ELEVATED_WINDOW` |
+| **Guard / Block Codes** | `BLACKLIST_DENIED` · `LOCAL_ONLY_BLOCKED` · `FEATURE_DISABLED` · `SCHEMA_DRIFT` · `LOOP_BLOCKED` · `DEPTH_CAP` · `BUDGET_CAP` · `IDLE_TIMEOUT` · `LOCK_CONFLICT` · `UIPI_ELEVATED_WINDOW` |
 | **Worktree & Diff Flags** | `UNTRUSTED` · `MODIFIED SINCE SNAPSHOT` · `RETAINED DIRTY` |

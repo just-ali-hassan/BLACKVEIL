@@ -72,16 +72,18 @@ Every `/api/v1/*` response includes:
 | :---: | :--- | :---: | :--- |
 | `400` | `VALIDATION_ERROR`, `INVALID_CURSOR` | `false` | Zod schema failure, invalid path/filter, corrupted pagination cursor |
 | `401` | `UNAUTHORIZED`, `TICKET_INVALID` | `false` | Missing/invalid Bearer token, expired/replayed ticket, stale `instance_id` cookie |
-| `403` | `INVALID_ORIGIN`, `BLACKLIST_DENIED`, `LOCAL_ONLY_BLOCKED`, `UIPI_ELEVATED_WINDOW` | `false` | Host/Origin mismatch, immutable/custom blacklist hit, cloud call in Local-Only Mode, elevated Windows UIPI target |
+| `403` | `INVALID_ORIGIN`, `BLACKLIST_DENIED`, `LOCAL_ONLY_BLOCKED`, `UIPI_ELEVATED_WINDOW`, `FEATURE_DISABLED`, `ACL_TAMPERED` | `false` | Host/Origin mismatch, immutable/custom blacklist hit, cloud call in Local-Only Mode, elevated Windows UIPI target, disabled `config.yaml` feature flag, or permissive NTFS ACL detected |
 | `404` | `NOT_FOUND` | `false` | Unknown workspace, memory, trace, span, approval, snapshot, or worktree ID |
 | `408` | `APPROVAL_TIMEOUT`, `IDLE_TIMEOUT` | `false` | Tier-3 fail-closed 5-minute expiry or 90 s CLI/stream idle watchdog abort |
 | `409` | `LOCK_CONFLICT`, `ALREADY_DECIDED`, `SNAPSHOT_DRIFT`, `CONFLICT` | `true` *(lock)* / `false` | Lease held by another span (`Retry-After` optional), approval already resolved, post-snapshot drift, idempotency mismatch |
 | `413` | `PAYLOAD_TOO_LARGE` | `false` | Request body exceeds `1 MB` limit |
-| `422` | `LOOP_BLOCKED`, `DEPTH_CAP`, `POLICY_DENIED` | `false` | `A → B → A` cycle, depth `> 5` exceeded, or invalid policy transition (kept off `429` so clients never auto-retry) |
+| `422` | `LOOP_BLOCKED`, `DEPTH_CAP`, `POLICY_DENIED`, `SCHEMA_DRIFT` | `false` | `A → B → A` cycle, depth `> 5` exceeded, invalid policy transition, or mutated external MCP tool schema (kept off `429` so clients never auto-retry) |
 | `423` | `PANIC_HALT_ACTIVE` | `false` | Daemon panic latch engaged; requires explicit human `Resume Operations` |
 | `429` | `BUDGET_CAP`, `RATE_LIMITED` | `false` / `true` | Trace/session token or USD hard ceiling reached; auth endpoint throttling |
 | `500` | `INTERNAL_ERROR` | `false` | Unexpected daemon failure (redacted; full trace logged locally with `request_id`) |
-| `503` | `DRIVER_UNAVAILABLE`, `SAFE_MODE_ACTIVE` | `true` | `blackveil-driver` restarting or halted in Safe / Memory-Only Mode (`Retry-After` included when restarting) |
+| `503` | `DRIVER_UNAVAILABLE`, `SAFE_MODE_ACTIVE`, `PROTOCOL_MISMATCH` | `true` | `blackveil-driver` restarting, halted in Safe / Memory-Only Mode (`Retry-After` included when restarting), or `protocol_version` / `driver_version` mismatch on spawn |
+
+> **MCP Tool-Profile Note:** Raw `tools/call` invocations targeting a tool outside the active session profile fail closed with MCP JSON-RPC `-32601 TOOL_NOT_IN_PROFILE` (see [MCP_CONNECTION.md](./MCP_CONNECTION.md#32-tool-visibility-profiles---profile--profile)).
 
 ---
 
@@ -103,7 +105,7 @@ Every `/api/v1/*` response includes:
 | `POST /api/v1/auth/ticket` | CLI Bearer | Mints a 256-bit single-use ticket (`30 s` TTL, RAM-only) for `blackveil ui` browser launch. |
 | `GET /auth/callback` | Unauth | Validates & atomically consumes `?ticket=...`, validates internal relative `next`, sets `HttpOnly; SameSite=Strict; Path=/` cookie bound to `instance_id`, returns `302` redirect with `Referrer-Policy: no-referrer`. |
 | `POST /api/v1/auth/session` | Unauth | Manual token unlock fallback (`{ token }`) → sets identical `HttpOnly` cookie. Rate-limited to `5 attempts/min` (`429 RATE_LIMITED`). |
-| `POST /api/v1/auth/logout` | Web / CLI | Clears the browser session cookie. |
+| `POST /api/v1/auth/logout` | Web / CLI | Clears the browser session cookie and adds `session_id` to the in-memory logout revocation set. |
 | `POST /api/v1/panic/kill` | Web / CLI | Fires Kill-Switch immediately (zero confirmation): terminates all Job Objects, revokes pending Tier-3 approvals, releases file locks, latches `PANIC_HALT_ACTIVE`, returns termination receipt. |
 | `POST /api/v1/panic/resume` | Web / CLI | Explicit human latch clear; returns `daemon_mode: "active"` (terminated jobs never auto-restart). |
 | `POST /api/v1/driver/restart` | Web / CLI | Manually resets driver restart counter and respawns `blackveil-driver` from Safe / Memory-Only Mode. |
@@ -143,13 +145,13 @@ Every `/api/v1/*` response includes:
 | :--- | :---: | :--- |
 | `GET /api/v1/approvals` | Web / CLI | Lists pending Tier-3 approvals (`expires_at ASC`) plus optional recent resolved receipts (`?status&limit`). |
 | `GET /api/v1/approvals/:id` | Web / CLI | Fetches a single approval receipt by ID (backs expired/resolved Windows Toast deep-links `/?approval=<id>`). |
-| `POST /api/v1/approvals/:id/decide` | Web / CLI | Body: `{ decision: "approve_once" \| "approve_for_trace" \| "deny", note? }`. Enforces `422 POLICY_DENIED` if `approve_for_trace` is attempted on irreversible, `CURSOR_HANDOFF`, or `CLOUD_VLM_UPLOAD`, and `409 ALREADY_DECIDED` if expired or resolved. |
+| `POST /api/v1/approvals/:id/decide` | Web / CLI | Body: `{ decision: "approve_once" \| "approve_for_trace" \| "deny", note? }`. Enforces `422 POLICY_DENIED` if `approve_for_trace` is attempted on irreversible actions, `CURSOR_HANDOFF`, `CLOUD_VLM_UPLOAD`, `LIVE_BROWSER_ATTACH`, or `UNTRUSTED`-tainted spans, and `409 ALREADY_DECIDED` if expired or resolved. |
 | `POST /api/v1/handoff/abort` | Web / CLI | Explicitly aborts an active Tier-3 `CURSOR_HANDOFF` via `blackveil-driver` and logs `CURSOR_HANDOFF_USER_ABORT`. |
 
 ### 2.6 Connected Agents (`agents.yaml`)
 | Method & Path | Auth | Contract & Key Notes |
 | :--- | :---: | :--- |
-| `GET /api/v1/agents` | Web / CLI | Lists Tier-1 & Tier-2 agents with status (`HEALTHY \| DEGRADED \| OFFLINE \| LOCAL-ONLY`), transport, capabilities, detected version, and active span count. |
+| `GET /api/v1/agents` | Web / CLI | Lists Tier-1, Tier-2, and `custom/*` agents with status (`HEALTHY \| DEGRADED \| OFFLINE \| LOCAL-ONLY`), `role`, `network_scope`, `cost_tier`, transport, capabilities, detected version, and active span count. |
 | `PATCH /api/v1/agents/:id` | Web / CLI | Toggles `enabled: boolean` (atomically updates `agents.yaml`). |
 | `POST /api/v1/agents/:id/health` | Web / CLI | Runs live `adapter.healthCheck()` for one agent (returns latency & version check). |
 | `POST /api/v1/agents/health` | Web / CLI | Runs bounded-concurrency `healthCheck()` across all enabled agents. |
@@ -170,7 +172,7 @@ Every `/api/v1/*` response includes:
 | `POST /api/v1/worktrees/:id/discard` | Web / CLI | Explicitly removes a `retained_dirty` worktree + temporary `blackveil/<span_id>` branch via `GitMutex` and marks `pruned`. |
 | `GET /api/v1/policy` | Web / CLI | Returns immutable kernel defaults (read-only), 3-tier summary, user-custom blacklists, and `local_only` state. |
 | `PUT /api/v1/policy/blacklists` | Web / CLI | Updates user-custom paths, windows, and domains blacklists (Zod-validated, atomic `policy.yaml` write; never weakens kernel defaults). |
-| `PATCH /api/v1/policy/local-only` | Web / CLI | Toggles `local_only: boolean` in `config.yaml` (immediately blocks/unblocks cloud HTTP adapters). |
+| `PATCH /api/v1/policy/local-only` | Web / CLI | Toggles `local_only: boolean` in `config.yaml` (immediately blocks/unblocks cloud HTTP adapters; attempting to toggle `local_only` off while `BLACKVEIL_LOCAL_ONLY=1` is set fails closed with `422 POLICY_DENIED`). |
 | `POST /api/v1/db/backup` | CLI Bearer | Triggers online `better-sqlite3` `.backup()` (`{ output_path? }`), returning `path`, `size_bytes`, and `sha256`. |
 | `POST /api/v1/db/rebuild-index` | CLI Bearer | Rebuilds `memories_fts` (`VALUES('rebuild')`) and re-enqueues durable memories into `embedding_jobs` while `blackveild` holds the writer lock. |
 
@@ -196,7 +198,7 @@ Every `/api/v1/*` response includes:
   - `{ "v": 1, "type": "hello", "instance_id"?: "...", "last_seq"?: 1042, "workspace_id"?: "ws_..." }`
   - `{ "v": 1, "type": "subscribe", "workspace_id": "ws_..." | null }`
 
-### 3.3 Canonical Event Catalog (12 Sequenced Events + 1 Ephemeral Tick)
+### 3.3 Canonical Event Catalog (11 Sequenced Events + 1 Ephemeral Tick)
 | `type` | Sequenced / Replay | Payload Summary & UI State Effect |
 | :--- | :---: | :--- |
 | `daemon.status` | Yes | `daemon_mode` (`active \| safe_mode \| panic_halt`), `driver_status`, `local_only` — updates Top Bar & Safe Mode banner. |
@@ -232,10 +234,10 @@ Every `/api/v1/*` response includes:
 ## 4. Rust Native Sidecar JSON-RPC 2.0 NDJSON Contract (`blackveild` ↔ `blackveil-driver`)
 
 ### 4.1 Transport, Framing & Isolation Rules
-- **Wire Format:** `\n`-terminated UTF-8 JSON-RPC 2.0 NDJSON over anonymous `stdin`/`stdout` pipes. `stdout` is strictly JSON-RPC frames (no `println!`); `stderr` carries structured Rust JSONL logs ingested into `~/.blackveil/logs/driver.log`.
+- **Wire Format:** `\n`-terminated UTF-8 JSON-RPC 2.0 NDJSON over anonymous `stdin`/`stdout` pipes. `stdout` is strictly JSON-RPC frames (no `println!`); `stderr` carries structured Rust JSONL logs ingested into `~/.blackveil/logs/driver.jsonl`.
 - **Priority Lane & Limits:** `1 MB` max single frame (`driver.proc_output` chunks capped at `64 KB`). Rust's `stdout` writer prioritizes safety/control frames (`driver.kill_triggered`, `driver.handoff_user_abort`, `driver.toast_action`, `driver.ping` responses) ahead of `driver.proc_output`.
 - **Zero-Orphan & Secret Suppression:** Every Job Object sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; `stdin` `EOF` immediately runs `proc.kill_all`, `input.reset_modifiers`, `hotkey.unregister`, and exits. RPC logging suppresses parameters/results for `secret.get`, `secret.set`, and `proc.spawn env_overrides`.
-- **Per-Method Timeouts (Enforced by `blackveild`):** `driver.ping` (`3 s` every `5 s`; 2 misses → restart), `uia.*` / `input.*` / `secret.*` / `toast.*` (`5 s`), `capture.*` (`10 s`), `proc.kill_job` / `proc.kill_all` (`2 s`).
+- **Per-Method Timeouts (Enforced by `blackveild`):** `driver.ping` (`3 s` every `5 s`; 3 consecutive misses / `15 s` → restart), `uia.*` / `input.*` / `secret.*` / `toast.*` (`5 s`), `capture.*` (`10 s`), `proc.kill_job` / `proc.kill_all` (`2 s`).
 
 ### 4.2 Request / Response Methods (Daemon → Driver, Mapped 1:1 to 8 Traits)
 | Namespace & Method | Key Params | Key Result | Safety / Implementation Invariants |
@@ -244,7 +246,7 @@ Every `/api/v1/*` response includes:
 | `driver.capabilities` | `{}` | `{ protocol_version: 1, driver_version, pid, os, arch, traits[], hotkey: { registered, chord }, ocr_languages[] }` | Called once on spawn; `protocol_version !== 1` fails closed |
 | `driver.shutdown` | `{ timeout_ms }` | `{ terminated_jobs }` | Graceful `kill_all` + `reset_modifiers` + `hotkey.unregister` + exit `0` |
 | `proc.spawn` | `{ span_id, cmd, args[], cwd, env_allowlist[], env_overrides?, pty: boolean, cols?, rows? }` | `{ job_id, pid }` | `CREATE_SUSPENDED` → attach Job Object → `ResumeThread`; streams `driver.proc_output` |
-| `proc.write_stdin` | `{ job_id, data, encoding: "utf8" \| "base64" }` | `{ bytes_written }` | Writes to child pipe or ConPTY input |
+| `proc.write_stdin` | `{ job_id, data, encoding: "utf8" \| "base64", close_stdin?: boolean }` | `{ bytes_written }` | Writes to child pipe or ConPTY input; `close_stdin: true` signals EOF atomically |
 | `proc.resize_pty` | `{ job_id, cols, rows }` | `{ ok: true }` | Resizes active ConPTY session |
 | `proc.kill_job` | `{ job_id, reason }` | `{ terminated: boolean }` | `TerminateJobObject` across entire descendant tree |
 | `proc.kill_all` | `{ reason }` | `{ terminated_jobs, active_handoff_aborted }` | Terminates all tracked Job Objects + aborts active handoff + `reset_modifiers` |

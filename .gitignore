@@ -28,6 +28,7 @@ drivers/**/target/
 # BLACKVEIL Runtime & Local Artifacts
 BLACKVEIL.md
 .blackveil/
+.blackveil-dev/
 *.db
 *.db-wal
 *.db-shm

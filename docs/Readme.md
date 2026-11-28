@@ -89,7 +89,7 @@ Because BLACKVEIL bridges autonomous agents to real OS capabilities, safety is e
 
 | Tier | Workload | Minimum Specs |
 | :--- | :--- | :--- |
-| **Base Tier** | Cloud APIs + CLI Agents + UIA/CDP + Lightweight OCR | 4-core CPU, 8 GB RAM, 500 MB free disk space, Node.js 20+ LTS (for v1 `npm` install), no GPU required |
+| **Base Tier** | Cloud APIs + CLI Agents + UIA/CDP + Lightweight OCR | 4-core CPU, 8 GB RAM, 500 MB free disk space, Node.js 22+ LTS (`>= 22.23.0`, for v1 `npm` install), no GPU required |
 | **Local AI Tier** | Ollama + Local Embeddings / Vision Models | 16 GB+ RAM (32 GB recommended for 14B–32B models), NVIDIA/AMD GPU with 8 GB+ VRAM *(optional; CPU inference works slowly for small models)* |
 
 ---
@@ -105,7 +105,7 @@ Because BLACKVEIL bridges autonomous agents to real OS capabilities, safety is e
   ```powershell
   npm i -g blackveil-os
   ```
-  Bundles the prebuilt `blackveil-driver` Windows native binary automatically.
+  Installs the platform-matched optional dependency (`@blackveil/driver-win32-x64`) automatically with zero custom `postinstall` scripts or runtime downloads.
 - **Post-v1 (Broad Windows Release):** Native self-contained distribution via `winget install Blackveil.OS` and Scoop, with an optional system tray indicator.
 
 ### Core CLI Commands
@@ -116,8 +116,8 @@ blackveil up                # Start the background daemon (--autostart for Windo
 blackveil down              # Gracefully stop the background daemon
 blackveil status            # Show live daemon, memory, and connected agent status
 blackveil doctor            # Run environment, driver, and dependency diagnostics
-blackveil connect <agent>   # Auto-wire MCP/CLI configs (e.g. claude, codex, gemini, antigravity)
-blackveil ui                # Open the local Web Control Center (http://localhost:4242)
+blackveil connect <agent>   # Auto-wire MCP/CLI configs (e.g. antigravity, claude-code, codex-cli, gemini, ollama)
+blackveil ui                # Open the local Web Control Center (http://127.0.0.1:4242)
 blackveil kill              # Immediate kill-switch terminating all active agent job trees
 ```
 
@@ -127,8 +127,9 @@ blackveil kill              # Immediate kill-switch terminating all active agent
 
 ```text
 blackveil-os/
-├── packages/             # Platform-agnostic core (daemon, cli, mcp, memory, delegation, shared-types)
+├── packages/             # Platform-agnostic 5-package DAG (shared, core, adapters, daemon, cli)
 ├── drivers/              # OS-specific desktop kernels & kill-switch watchdogs
+│   ├── common/           # Shared NDJSON JSON-RPC 2.0 dispatcher & 8 OS abstraction traits
 │   └── windows/          # Rust sidecar: UIA, Windows.Graphics.Capture, Job Objects, Ctrl+Alt+Esc
 ├── web/                  # Local Control Center UI (localhost:4242 — React + Vite)
 ├── presets/              # Default agents.yaml templates & built-in safety blacklists
@@ -160,7 +161,7 @@ blackveil-os/
 | [FEATURE_DEVELOPMENT.md](./FEATURE_DEVELOPMENT.md) | Feature implementation specs and engineering workflows |
 | [TESTING_AND_QA.md](./TESTING_AND_QA.md) | Unit, integration, safety-gate, and kill-switch E2E verification |
 | [DEBUGGING.md](./DEBUGGING.md) | Telemetry, structured logs, diagnostics, and troubleshooting |
-| [AGENTS.md](./AGENTS.md) | Repository coding conventions and agent operating rules |
+| [AGENTS.md](../AGENTS.md) | Repository coding conventions and agent operating rules |
 
 ---
 

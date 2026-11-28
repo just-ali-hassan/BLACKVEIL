@@ -39,7 +39,7 @@ v1 must deliver five end-to-end journeys mapping 1-to-1 across all four pillars 
 | :---: | :--- | :--- |
 | **J1** | **Zero-Friction Onboarding & Multi-AI Wiring** | User installs via `npm i -g blackveil-os`, runs `blackveil init` and `blackveil up`, wires 2+ Tier-1 AIs via `blackveil connect <agent>`, and verifies all subsystems green via `blackveil doctor` in `< 5 minutes`. |
 | **J2** | **Zero-Loss Tool Switching** | Agent A (e.g., Antigravity or Claude Code) records an architectural decision and task state into `brain.db`. `BLACKVEIL.md` and `AGENTS.md` auto-sync atomically. User switches to Agent B (e.g., Codex CLI or Ollama), which reads the exact live state without manual re-prompting. |
-| **J3** | **Guarded Cross-Agent Delegation** | A primary agent invokes `delegate_task` to hand a subtask to a specialized teammate (by explicit agent name or capability tag) with narrowed workspace scope, daemon-enforced file lease locks (or optional Git worktree isolation), and loop/depth/budget guards. |
+| **J3** | **Guarded Cross-Agent Delegation** | A primary agent invokes `blackveil_delegate_task` to hand a subtask to a specialized teammate (by explicit agent name or capability tag) with narrowed workspace scope, daemon-enforced file lease locks (or optional Git worktree isolation), and loop/depth/budget guards. |
 | **J4** | **Background-First Desktop & Browser Task** | An agent executes a multi-surface workflow following the strict Escalation Ladder (Terminal/FS → isolated CDP browser → background Windows UIA patterns → on-demand `Windows.Media.Ocr`), leaving the user's cursor untouched—and pausing at a Tier-3 **Cursor Handoff Lock** if foreground `SendInput` is ever required. |
 | **J5** | **Emergency Halt, Audit & Rollback** | Mid-run, the user presses `Ctrl + Alt + Esc` (or clicks the Control Center Panic button / runs `blackveil kill`). `blackveil-driver` terminates all active agent Windows Job Objects in `< 250 ms`, revokes pending approvals, releases locks, and lets the user inspect the call tree and restore a Tier-2 shadow-copy snapshot in `localhost:4242`. |
 
@@ -52,11 +52,11 @@ v1 must deliver five end-to-end journeys mapping 1-to-1 across all four pillars 
 #### 3.1.1 Two-Tier Memory Scoping & Typed Records
 - **Global Scope:** User preferences, coding style, machine environment facts, and cross-project agent routing preferences.
 - **Workspace Scope (keyed by canonical repo/workspace root):**
-  1. **Architectural Decision Records (ADRs)**
-  2. **Active Task / Session State**
-  3. **Append-Only Action / Audit Logs**
-  4. **File / Module Summaries**
-  5. **Known Bugs / Constraints**
+  1. **Architectural Decision Records (`ADR`)** *(also holds pinned architectural constraints)*
+  2. **Active Task / Session State (`task`)**
+  3. **File / Module Summaries (`summary`)** *(known bugs/constraints are stored as tagged `ADR` or `summary` records)*
+  4. **Workspace Preferences (`preference`)**
+  - *(Note: High-volume append-only action/audit logs live in the separate `action_logs` ledger table in `brain.db` rather than the `memories` table.)*
 - **Mandatory Record Metadata:** Every record stores `source_agent`, `created_at`, `updated_at`, `pinned` (boolean; pinned records are never auto-pruned), and optional `ttl` for short-lived task context.
 
 #### 3.1.2 Search & Retrieval
@@ -86,7 +86,7 @@ v1 must deliver five end-to-end journeys mapping 1-to-1 across all four pillars 
   - **xAI Grok** (OpenAI-compatible HTTP adapter)
   - **NVIDIA NIM** (OpenAI-compatible HTTP adapter)
 
-#### 3.2.2 Hybrid `delegate_task` Interface
+#### 3.2.2 Hybrid `blackveil_delegate_task` Interface
 - Unified delegation primitive supporting both:
   - **Explicit Targeting:** `agent: "<id>"` (e.g., `"codex-cli"`) when the caller or user requests a specific tool.
   - **Capability-Based Routing:** `capability: "local-fast" | "deep-code" | "vision" | "cheap-summary"` resolved dynamically via `agents.yaml` tags, live health status, priority, and cost tier (with automatic fallback if the primary agent is offline or rate-limited).
@@ -133,7 +133,7 @@ Every desktop action uses the highest-reliability, background-first surface avai
 #### 3.4.1 3-Tier Risk Classification & Customization
 | Tier | Policy Behavior | Concrete v1 Examples |
 | :---: | :--- | :--- |
-| **Tier 1 (Auto-Run)** | Runs silently in background; logged to `brain.db` | Reading workspace files, `memory.read/write/search`, `git status/diff/log`, read-only UIA tree inspection, background CDP navigation/DOM read on non-blacklisted domains, read-only shell commands (`ls`, `rg`, `tsc --noEmit`), on-demand local OCR on non-blacklisted windows |
+| **Tier 1 (Auto-Run)** | Runs silently in background; logged to `brain.db` | Reading workspace files, `blackveil_memory_search` / `blackveil_memory_write` / `blackveil_memory_list`, `git status/diff/log`, read-only UIA tree inspection, background CDP navigation/DOM read on non-blacklisted domains, read-only shell commands (`ls`, `rg`, `tsc --noEmit`), on-demand local OCR on non-blacklisted windows |
 | **Tier 2 (Snapshot + Auto-Run)** | Captures pre-change snapshot first, then executes automatically | Creating/editing/patching files inside registered workspace roots, running local tests/linters/formatters, `git add/commit` on local branches, non-destructive UIA control actions inside allowlisted local dev apps, isolated browser form interaction on localhost/dev domains |
 | **Tier 3 (Pause for Human Approval)** | Halts execution until explicit user approval; fail-closed on timeout | Deleting files/directories or editing outside workspace roots, arbitrary/networked/install shell commands (`rm`, `curl \| sh`, `npm install`, `git push --force`), foreground Cursor Handoff Lock (`SendInput`), attaching CDP to a live personal browser, sending external network/email/chat messages, budget extension requests, or any cloud VLM screenshot upload |
 
@@ -195,13 +195,13 @@ Historical telemetry/cost charts & CSV exports, visual drag-and-drop policy rule
 - **Kernel-Guaranteed Child Termination:** Every spawned CLI, shell, and browser child runs inside a non-inheritable Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 - **Bidirectional Fail-Closed Supervision:**
   - If `blackveil-driver` crashes, `blackveild` immediately fails closed on all active kernel/Tier-3 actions and restarts the sidecar with bounded exponential backoff (max 3 restarts in 60s before entering Safe/Memory-Only Mode and alerting the user).
-  - If `blackveild` crashes, `blackveil-driver` terminates active agent Job Objects immediately while keeping the emergency kill-switch hot.
+  - If `blackveild` crashes, `blackveil-driver` immediately receives `EOF` on `stdin`, runs `ProcessSupervisor::kill_all()`, `InputBackend::reset_modifier_keys()`, and `hotkey.unregister()`, and exits cleanly (preventing zombie driver processes).
 - **`brain.db` Durability:** SQLite `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL` (optional `FULL` mode in config for power-loss durability), `PRAGMA busy_timeout = 5000`, and graceful WAL checkpointing on shutdown.
 - **Clean Startup Recovery:** On every startup, `blackveild` atomically purges stale file lease locks from dead sessions, marks unfinished in-flight spans as `aborted_crash`, revokes expired pending approvals, and reconciles leftover temporary snapshots/worktrees without deleting uncommitted user work.
 
 ### 4.3 Privacy & Network Posture
 - **Strict Loopback Binding:** Control Center and local HTTP/WS APIs bind exclusively to `127.0.0.1:4242` (never `0.0.0.0`); MCP prefers `stdio` locally.
-- **DNS Rebinding & Auth Protection:** Local HTTP/WebSocket endpoints validate `Host` and `Origin` headers (`localhost` / `127.0.0.1` / `[::1]` only) and require a locally generated auth token.
+- **DNS Rebinding & Auth Protection:** Local HTTP/WebSocket endpoints strictly validate exact `Host: 127.0.0.1:<port>` and `Origin: http://127.0.0.1:<port>` headers and require a locally generated auth token.
 - **Zero Telemetry / Zero Silent Uploads:** No usage analytics, crash uploads, or background update pings by default. `brain.db`, workspace files, and window captures stay 100% on-device; cloud VLM screenshot uploads require explicit opt-in + Tier-3 consent; an optional `"Local-Only Mode"` toggle blocks all cloud adapters at the daemon layer.
 
 ### 4.4 Retention Defaults (User-Configurable)
@@ -218,7 +218,7 @@ Historical telemetry/cost charts & CSV exports, visual drag-and-drop policy rule
 - `blackveild` (TypeScript/Node.js) + `blackveil-driver` (Rust Windows sidecar) over strict JSON-RPC/stdio.
 - `brain.db` (SQLite WAL + FTS5) + unidirectional `BLACKVEIL.md` / `AGENTS.md` atomic sync.
 - MCP + headless CLI + OpenAI-compatible HTTP adapters (Tier-1 auto-connect via `blackveil connect` + Tier-2 `agents.yaml` presets).
-- Unified `delegate_task` with scope narrowing, loop/depth/budget/90s-idle guards, and enforced file lease locks.
+- Unified `blackveil_delegate_task` with scope narrowing, loop/depth/budget/90s-idle guards, and enforced file lease locks.
 - Escalation Ladder surfaces: ConPTY Terminal/FS, isolated CDP browser, background Windows UIA patterns, on-demand `Windows.Media.Ocr`, and Tier-3 Cursor Handoff Lock for foreground fallback.
 - 3-tier safety gate, unified Tier-2 shadow-copy snapshots & rollback, hard blacklists, and `Ctrl + Alt + Esc` / `blackveil kill` Job Object kill-switch.
 - 5-view `localhost:4242` Control Center + Persistent Status & Panic Bar.
@@ -285,7 +285,7 @@ v1 is ship-ready only when 100% of automated gates pass on a clean **Windows 11 
 | # | Risk | Severity | v1 Mitigation |
 | :---: | :--- | :---: | :--- |
 | **1** | **Upstream CLI Flag / Output Drift** (Claude Code, Codex CLI, Antigravity, OpenCode changing flags or schemas) | High | Isolate every CLI behind thin, version-checked adapter definitions; prefer MCP and structured machine flags (`--json` / headless SDKs) over ANSI/stdout scraping; check CLI compatibility in `blackveil doctor`. |
-| **2** | **Windows UIA Limitations in Electron / CEF / Custom-Canvas Apps** | High | Enforce the strict Escalation Ladder (Terminal → CDP → UIA → on-demand OCR → Tier-3 Cursor Handoff Lock); never silently fall back to `SendInput`; return structured `UIA_UNSUPPORTED` errors when background control is impossible. |
+| **2** | **Windows UIA Limitations in Electron / CEF / Custom-Canvas Apps** | High | Enforce the strict Escalation Ladder (Terminal → CDP → UIA → on-demand OCR → Tier-3 Cursor Handoff Lock); never silently fall back to `SendInput`; return structured `PATTERN_UNSUPPORTED` (`-32013`) errors when background control is impossible. |
 | **3** | **Accidental Secret / PII Leakage into `brain.db`, Logs, or `BLACKVEIL.md`** | Critical | Run a synchronous pre-write **Secret Redaction Filter** (regex + entropy checks for API keys, JWTs, AWS/GitHub/AI tokens, PEM keys, bearer headers) before writing to `brain.db`, JSONL logs, or `BLACKVEIL.md`; never index blacklisted paths; `.gitignore` `BLACKVEIL.md` by default. |
 | **4** | **Prompt Injection via Untrusted Web Pages, Files, or OCR Text** | Critical | Never rely on LLM prompt obedience for security. Wrap external DOM/OCR/file snippets with untrusted-data provenance markers, enforce blacklists deterministically in the Policy Plane, require Tier-3 approval for arbitrary shell/network/destructive/foreground actions, and forbid agents from editing `~/.blackveil/policy.yaml` or blacklists. |
 | **5** | **Windows Defender / SmartScreen False Positives on Rust `blackveil-driver.exe`** | High | Ship transparent, reproducible GitHub Actions builds with published SHA-256 checksums, avoid binary packers/obfuscators, submit pre-release binaries to Microsoft Defender Security Intelligence, support local source builds, and adopt code signing (e.g., Azure Trusted Signing) for v1.1 `winget` releases. |
