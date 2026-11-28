@@ -1,0 +1,44 @@
+# Editors & Notes
+.obsidian/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+
+# OS Junk
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Node / pnpm / TypeScript / Vite
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+.pnpm-store/
+coverage/
+
+# Rust / Cargo
+target/
+drivers/**/target/
+
+# BLACKVEIL Runtime & Local Artifacts
+BLACKVEIL.md
+.blackveil/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets & Local Env
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+
+# Logs & Temp Files
+*.log
+*.tmp
