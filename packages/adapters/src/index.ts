@@ -29,3 +29,5 @@ export function getAdapterRegistrySummary(): AdapterRegistrySummary {
     unavailableCode: "DRIVER_UNAVAILABLE",
   };
 }
+
+export * from "./rust-driver-rpc/index.js";

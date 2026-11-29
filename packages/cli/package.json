@@ -16,7 +16,11 @@
     "build": "tsdown"
   },
   "dependencies": {
+    "@blackveil/adapters": "workspace:*",
+    "@blackveil/core": "workspace:*",
     "@blackveil/daemon": "workspace:*",
-    "@blackveil/shared": "workspace:*"
+    "@blackveil/shared": "workspace:*",
+    "commander": "^15.1.0",
+    "yaml": "^2.9.1"
   }
 }

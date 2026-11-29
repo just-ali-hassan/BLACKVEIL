@@ -31,3 +31,8 @@ export function getCoreMetadata(): CoreHealthMetadata {
     defaultDenyCode: "POLICY_DENIED",
   };
 }
+
+export * from "./internal/atomic-fs.js";
+export * from "./memory/index.js";
+export * from "./redaction/index.js";
+export * from "./sync/index.js";
