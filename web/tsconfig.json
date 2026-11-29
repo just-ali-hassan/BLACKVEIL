@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "rootDir": ".",
+    "outDir": "dist/.tsc",
+    "emitDeclarationOnly": true,
+    "types": ["vite/client"]
+  },
+  "references": [{ "path": "../packages/shared" }],
+  "include": ["src", "tests"]
+}
