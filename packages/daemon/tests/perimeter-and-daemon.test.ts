@@ -12,6 +12,8 @@ import {
   BlackveilDaemon,
   bootstrapBlackveilHome,
   DaemonAlreadyRunningError,
+  inspectWindowsAcls,
+  parseSddlAcl,
   resolveCurrentUserSid,
   verifyOwnerOnlyAcls,
 } from "../src/index.js";
@@ -194,18 +196,10 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
 
     if (process.platform === "win32") {
       const userSid = await resolveCurrentUserSid();
-      // Confirm no Users/Everyone/Authenticated Users ACEs exist
-      const psCheck = execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `(Get-Acl -LiteralPath '${home}').Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }`,
-        ],
-        { encoding: "utf8" },
-      );
-      const sids = psCheck.trim().split(/\r?\n/);
+      // Confirm no Users/Everyone/Authenticated Users ACEs exist via icacls SDDL inspection
+      const [homeAcl] = await inspectWindowsAcls([home], userSid);
+      expect(homeAcl?.protectedDacl).toBe(true);
+      const sids = (homeAcl?.rules ?? []).map((r) => r.sid);
       expect(sids).toContain(userSid);
       expect(sids).toContain("S-1-5-18");
       expect(sids).not.toContain("S-1-5-32-545");
@@ -301,21 +295,11 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
     db.close();
 
     if (process.platform === "win32") {
-      // Confirm brain.db currently has inheritance enabled (AreAccessRulesProtected === false)
+      // Confirm brain.db currently has inheritance enabled (protectedDacl === false)
       // and inherits only owner + SYSTEM FullControl ACEs from BLACKVEIL_HOME.
-      const dbAclRaw = execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `$a = Get-Acl -LiteralPath '${bootstrap.paths.dbPath}'; @{ protected = [bool]$a.AreAccessRulesProtected; inherited = @($a.Access | Where-Object { $_.IsInherited }).Count } | ConvertTo-Json -Compress`,
-        ],
-        { encoding: "utf8" },
-      );
-      const dbAcl = JSON.parse(dbAclRaw.trim()) as { protected: boolean; inherited: number };
-      expect(dbAcl.protected).toBe(false);
-      expect(dbAcl.inherited).toBeGreaterThanOrEqual(2);
+      const [dbAcl] = await inspectWindowsAcls([bootstrap.paths.dbPath]);
+      expect(dbAcl?.protectedDacl).toBe(false);
+      expect((dbAcl?.rules ?? []).filter((r) => r.inherited).length).toBeGreaterThanOrEqual(2);
     }
 
     // 2. up: daemon startup must accept inherited owner-only ACEs on brain.db inside PROTECTED_DACL BLACKVEIL_HOME
@@ -375,6 +359,39 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
       ).rejects.toMatchObject({ code: "ACL_TAMPERED" });
     }
   }, 30_000);
+
+  it("parses icacls SDDL (PROTECTED_DACL, inherited ACEs, SACL boundaries, SID aliases, and Deny rules) without PowerShell Get-Acl", () => {
+    const ownerSid = "S-1-5-21-100-200-300-500"; // Built-in Administrator (LA alias)
+
+    const protectedParsed = parseSddlAcl(
+      "C:\\bv",
+      "D:PAI(A;OICI;FA;;;SY)(A;OICI;0x1f01ff;;;LA)S:AI(ML;;NW;;;ME)",
+      ownerSid,
+    );
+    expect(protectedParsed.error).toBeUndefined();
+    expect(protectedParsed.protectedDacl).toBe(true);
+    expect(protectedParsed.rules).toEqual([
+      { sid: "S-1-5-18", rights: "FullControl", type: "Allow", inherited: false },
+      { sid: ownerSid, rights: "FullControl", type: "Allow", inherited: false },
+    ]);
+
+    const childInheritedParsed = parseSddlAcl(
+      "C:\\bv\\brain.db",
+      "D:AI(D;;0x100116;;;LA)(A;;FR;;;BU)(A;ID;FA;;;SY)(A;OICIIOID;FA;;;WD)(A;ID;FA;;;AU)",
+      ownerSid,
+    );
+    expect(childInheritedParsed.protectedDacl).toBe(false);
+    expect(childInheritedParsed.rules).toEqual([
+      { sid: ownerSid, rights: "0x100116", type: "Deny", inherited: false },
+      { sid: "S-1-5-32-545", rights: "FR", type: "Allow", inherited: false },
+      { sid: "S-1-5-18", rights: "FullControl", type: "Allow", inherited: true },
+      { sid: "S-1-1-0", rights: "FullControl", type: "Allow", inherited: true, inheritOnly: true },
+      { sid: "S-1-5-11", rights: "FullControl", type: "Allow", inherited: true },
+    ]);
+
+    const nullDacl = parseSddlAcl("C:\\bv\\null", "D:NO_ACCESS_CONTROL", ownerSid);
+    expect(nullDacl.error).toContain("NO_ACCESS_CONTROL");
+  });
 });
 
 describe("blackveild + compiled blackveil-driver.exe Checkpoint 1 E2E", () => {
