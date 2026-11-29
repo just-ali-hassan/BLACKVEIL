@@ -19,8 +19,8 @@ use crate::rpc::{
     ToastShowApprovalParams,
 };
 use crate::traits::{
-    ALL_TRAIT_NAMES, HotkeyWatchdog, InputBackend, NotificationBackend, OcrBackend,
-    ProcessSupervisor, ScreenCaptureBackend, SecretStoreBackend, UiAutomationBackend,
+    HotkeyWatchdog, InputBackend, NotificationBackend, OcrBackend, ProcessSupervisor,
+    ScreenCaptureBackend, SecretStoreBackend, UiAutomationBackend,
 };
 
 /// Bundle of all 8 platform-neutral OS backend implementations.
@@ -43,6 +43,7 @@ pub struct DriverMetadata {
     pub pid: u32,
     pub os: String,
     pub arch: String,
+    pub traits: Vec<String>,
 }
 
 /// Result of dispatching a single NDJSON line or request.
@@ -174,7 +175,7 @@ impl Dispatcher {
                     pid: self.metadata.pid,
                     os: self.metadata.os.clone(),
                     arch: self.metadata.arch.clone(),
-                    traits: ALL_TRAIT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
+                    traits: self.metadata.traits.clone(),
                     hotkey: self.backends.hotkey.status(),
                     ocr_languages,
                 })
@@ -412,6 +413,7 @@ mod tests {
         SecretDeleteResult, SecretGetResult, SecretListKeysResult, StartHandoffMonitorResult,
         ToastShowApprovalResult, WindowMeta,
     };
+    use crate::traits::ALL_TRAIT_NAMES;
 
     struct StubBackend;
 
@@ -541,6 +543,7 @@ mod tests {
                 pid: 4242,
                 os: "windows".to_owned(),
                 arch: "x86_64".to_owned(),
+                traits: ALL_TRAIT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
             },
             DriverBackends {
                 uia: stub.clone(),
