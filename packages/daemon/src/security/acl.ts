@@ -31,6 +31,28 @@ function escapePowerShellLiteral(value: string): string {
 }
 
 /**
+ * Fails closed with `AclTamperedError` if `targetPath` is a symbolic link or NTFS junction.
+ * Ignores `ENOENT` so callers can safely pre-check paths that do not exist yet.
+ */
+export async function assertNotSymlinkOrJunction(targetPath: string): Promise<void> {
+  let stat: fsSync.Stats;
+  try {
+    stat = await fs.lstat(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new AclTamperedError(
+      targetPath,
+      "symbolic link or NTFS junction is forbidden in BLACKVEIL_HOME",
+    );
+  }
+}
+
+/**
  * Resolves the current Windows user's raw SID (`S-1-5-21-...`) via `whoami /user /fo csv /nh`.
  * Never relies on localized group/account names.
  */
@@ -133,6 +155,7 @@ function validateInspection(
   const allowedSids = new Set([userSid, WELL_KNOWN_SYSTEM_SID]);
   const unexpectedSids = new Set<string>();
   let hasOwnerFullControl = false;
+  let hasSystemFullControl = false;
 
   for (const rule of inspection.rules) {
     if (rule.inherited) {
@@ -142,14 +165,35 @@ function validateInspection(
         unexpectedSids: [],
       };
     }
-    if (FORBIDDEN_PUBLIC_SIDS.has(rule.sid)) {
+    if (FORBIDDEN_PUBLIC_SIDS.has(rule.sid) || !allowedSids.has(rule.sid)) {
       unexpectedSids.add(rule.sid);
-    } else if (!allowedSids.has(rule.sid)) {
-      unexpectedSids.add(rule.sid);
-    } else if (rule.sid === userSid && rule.type === "Allow") {
-      if (rule.rights.includes("FullControl")) {
-        hasOwnerFullControl = true;
+      continue;
+    }
+    if (rule.type !== "Allow") {
+      return {
+        ok: false,
+        reason: `explicit ${rule.type} ACE present for SID ${rule.sid}`,
+        unexpectedSids: [],
+      };
+    }
+    if (rule.sid === userSid) {
+      if (!rule.rights.includes("FullControl")) {
+        return {
+          ok: false,
+          reason: `insufficient Allow rights '${rule.rights}' for owner SID ${userSid}`,
+          unexpectedSids: [],
+        };
       }
+      hasOwnerFullControl = true;
+    } else if (rule.sid === WELL_KNOWN_SYSTEM_SID) {
+      if (!rule.rights.includes("FullControl")) {
+        return {
+          ok: false,
+          reason: `insufficient Allow rights '${rule.rights}' for SYSTEM SID ${WELL_KNOWN_SYSTEM_SID}`,
+          unexpectedSids: [],
+        };
+      }
+      hasSystemFullControl = true;
     }
   }
 
@@ -170,20 +214,45 @@ function validateInspection(
     };
   }
 
+  if (!hasSystemFullControl) {
+    return {
+      ok: false,
+      reason: `missing FullControl Allow ACE for SYSTEM SID ${WELL_KNOWN_SYSTEM_SID}`,
+      unexpectedSids: [],
+    };
+  }
+
   return { ok: true, unexpectedSids: [] };
 }
 
 /**
  * Verifies owner-only `PROTECTED_DACL` across one or more paths.
- * Fails closed with `AclTamperedError` (`ACL_TAMPERED`) if any permissive ACE or inheritance is detected.
+ * Fails closed with `AclTamperedError` (`ACL_TAMPERED`) if any symlink/junction,
+ * permissive ACE, Deny ACE, or inheritance is detected.
  */
 export async function verifyOwnerOnlyAcls(targetPaths: readonly string[]): Promise<void> {
-  const existing = targetPaths.filter((p) => fsSync.existsSync(p));
+  const existing: string[] = [];
+  for (const p of targetPaths) {
+    await assertNotSymlinkOrJunction(p);
+    if (fsSync.existsSync(p)) {
+      existing.push(p);
+    }
+  }
   if (existing.length === 0) return;
 
   if (process.platform !== "win32") {
+    const currentUid = process.getuid?.();
     for (const p of existing) {
-      const stat = await fs.stat(p);
+      const stat = await fs.lstat(p);
+      if (stat.isSymbolicLink()) {
+        throw new AclTamperedError(p, "symbolic link is forbidden");
+      }
+      if (currentUid !== undefined && stat.uid !== currentUid) {
+        throw new AclTamperedError(
+          p,
+          `POSIX owner uid ${stat.uid} does not match current uid ${currentUid}`,
+        );
+      }
       if ((stat.mode & 0o077) !== 0) {
         throw new AclTamperedError(
           p,
@@ -209,12 +278,25 @@ export async function verifyOwnerOnlyAcl(targetPath: string): Promise<void> {
   await verifyOwnerOnlyAcls([targetPath]);
 }
 
+async function runIcaclsOrThrow(targetPath: string, args: readonly string[]): Promise<void> {
+  try {
+    await execFileAsync("icacls", args, { windowsHide: true, encoding: "utf8" });
+  } catch (err) {
+    throw new AclTamperedError(
+      targetPath,
+      `icacls failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 /**
  * Enforces owner-only `PROTECTED_DACL` using raw Windows SIDs (current user SID + `*S-1-5-18`).
  * Strips inheritance and removes `Everyone` (`S-1-1-0`), `Users` (`S-1-5-32-545`),
- * `Authenticated Users` (`S-1-5-11`), and any other unexpected explicit ACEs.
+ * `Authenticated Users` (`S-1-5-11`), Deny ACEs, and any other unexpected explicit ACEs.
  */
 export async function hardenOwnerOnlyAcl(targetPath: string, isDirectory: boolean): Promise<void> {
+  await assertNotSymlinkOrJunction(targetPath);
+
   if (process.platform !== "win32") {
     await fs.chmod(targetPath, isDirectory ? 0o700 : 0o600);
     return;
@@ -223,21 +305,21 @@ export async function hardenOwnerOnlyAcl(targetPath: string, isDirectory: boolea
   const userSid = await resolveCurrentUserSid();
   const perm = isDirectory ? "(OI)(CI)F" : "F";
 
-  await execFileAsync(
-    "icacls",
-    [
-      targetPath,
-      "/inheritance:r",
-      "/remove",
-      "*S-1-1-0",
-      "*S-1-5-32-545",
-      "*S-1-5-11",
-      "/grant:r",
-      `*${userSid}:${perm}`,
-      `*${WELL_KNOWN_SYSTEM_SID}:${perm}`,
-    ],
-    { windowsHide: true, encoding: "utf8" },
-  );
+  await runIcaclsOrThrow(targetPath, [
+    targetPath,
+    "/inheritance:r",
+    "/remove",
+    "*S-1-1-0",
+    "*S-1-5-32-545",
+    "*S-1-5-11",
+    `/remove:d`,
+    `*${userSid}`,
+    `/remove:d`,
+    `*${WELL_KNOWN_SYSTEM_SID}`,
+    "/grant:r",
+    `*${userSid}:${perm}`,
+    `*${WELL_KNOWN_SYSTEM_SID}:${perm}`,
+  ]);
 
   // Inspect and strip any other unexpected explicit ACEs (e.g., BUILTIN\Administrators or extra accounts).
   const inspections = await inspectWindowsAcls([targetPath]);
@@ -249,10 +331,7 @@ export async function hardenOwnerOnlyAcl(targetPath: string, isDirectory: boolea
   const check = validateInspection(inspection, userSid);
   if (!check.ok && check.unexpectedSids.length > 0) {
     const removeArgs = check.unexpectedSids.flatMap((sid) => ["/remove", `*${sid}`]);
-    await execFileAsync("icacls", [targetPath, ...removeArgs], {
-      windowsHide: true,
-      encoding: "utf8",
-    });
+    await runIcaclsOrThrow(targetPath, [targetPath, ...removeArgs]);
 
     const recheck = (await inspectWindowsAcls([targetPath]))[0];
     if (!recheck) {

@@ -32,6 +32,21 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs: number,
+  label: string,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (!predicate()) {
+    throw new Error(`Timed out after ${timeoutMs}ms waiting for condition: ${label}`);
+  }
+}
+
 afterEach(async () => {
   while (activeClients.length > 0) {
     const client = activeClients.pop();
@@ -196,8 +211,8 @@ describe("RustDriverRpcClient (live compiled blackveil-driver.exe)", () => {
     expect(spawned.pid).toBeGreaterThan(0);
     expect(isPidAlive(spawned.pid)).toBe(true);
 
-    // Wait briefly for stdout chunk
-    await new Promise((r) => setTimeout(r, 250));
+    // Wait event-driven/bounded for stdout chunk (avoids flaky fixed sleep under CPU load)
+    await waitForCondition(() => outputs.join("").includes("ready:"), 5_000, "proc_output ready:");
     expect(outputs.join("")).toContain("ready:");
 
     // Verify proc.spawn env_overrides was suppressed in RPC logs
@@ -207,6 +222,7 @@ describe("RustDriverRpcClient (live compiled blackveil-driver.exe)", () => {
 
     const killRes = await client.proc.killAll({ reason: "unit_test_cleanup" });
     expect(killRes.terminated_jobs).toBe(1);
+    await waitForCondition(() => !isPidAlive(spawned.pid), 2_000, "spawned pid terminated");
     expect(isPidAlive(spawned.pid)).toBe(false);
 
     // Also test secret RPC log suppression with a unique temporary key

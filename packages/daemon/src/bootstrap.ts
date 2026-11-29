@@ -15,7 +15,12 @@ import {
   type PolicyYaml,
   PolicyYamlSchema,
 } from "./config/schemas.js";
-import { hardenOwnerOnlyAcl, verifyOwnerOnlyAcls } from "./security/acl.js";
+import {
+  assertNotSymlinkOrJunction,
+  hardenOwnerOnlyAcl,
+  verifyOwnerOnlyAcl,
+  verifyOwnerOnlyAcls,
+} from "./security/acl.js";
 
 export const BLACKVEIL_SUBDIRS = ["logs", "tmp", "backups", "snapshots", "worktrees"] as const;
 
@@ -84,6 +89,7 @@ export function getBlackveilHomePaths(homeDir: string): BlackveilHomePaths {
  * Unconditionally removes all entries inside `tmp/` on daemon startup (`docs/ARCHITECTURE.md` §9.1).
  */
 export async function sweepTmpDir(tmpDir: string): Promise<number> {
+  await assertNotSymlinkOrJunction(tmpDir);
   if (!fsSync.existsSync(tmpDir)) return 0;
   const entries = await fs.readdir(tmpDir, { withFileTypes: true });
   let removed = 0;
@@ -102,6 +108,7 @@ async function ensureYamlConfigFile<T>(
   createIfMissing: boolean,
   createdFiles: string[],
 ): Promise<T> {
+  await assertNotSymlinkOrJunction(filePath);
   if (!fsSync.existsSync(filePath)) {
     if (!createIfMissing) {
       throw new Error(`Missing required config file: ${filePath}. Run 'blackveil init' first.`);
@@ -135,42 +142,51 @@ export async function bootstrapBlackveilHome(
   const createDefaults = options.createDefaults ?? true;
   const createdFiles: string[] = [];
 
-  const homeExisted = fsSync.existsSync(paths.homeDir);
-  const alreadyInitialized =
-    homeExisted &&
-    fsSync.existsSync(paths.configPath) &&
-    fsSync.existsSync(paths.logsDir) &&
-    fsSync.existsSync(paths.tmpDir);
+  await assertNotSymlinkOrJunction(paths.homeDir);
 
+  const homeExisted = fsSync.existsSync(paths.homeDir);
   if (!homeExisted) {
     await fs.mkdir(paths.homeDir, { recursive: true });
     // Harden root directory BEFORE creating any child directories or temp files.
     await hardenOwnerOnlyAcl(paths.homeDir, true);
-  } else if (!alreadyInitialized || repairAcl) {
+  } else if (repairAcl) {
     await hardenOwnerOnlyAcl(paths.homeDir, true);
+  } else {
+    // Existing BLACKVEIL_HOME must already hold owner-only PROTECTED_DACL when repairAcl is false.
+    await verifyOwnerOnlyAcl(paths.homeDir);
   }
 
   for (const sub of BLACKVEIL_SUBDIRS) {
     const subPath = path.join(paths.homeDir, sub);
-    const subExisted = fsSync.existsSync(subPath);
-    if (!subExisted) {
+    await assertNotSymlinkOrJunction(subPath);
+    if (!fsSync.existsSync(subPath)) {
       await fs.mkdir(subPath, { recursive: true });
       await hardenOwnerOnlyAcl(subPath, true);
-    } else if (!alreadyInitialized || repairAcl) {
+    } else if (repairAcl) {
       await hardenOwnerOnlyAcl(subPath, true);
     }
   }
 
-  if (repairAcl && fsSync.existsSync(paths.authTokenPath)) {
-    await hardenOwnerOnlyAcl(paths.authTokenPath, false);
+  if (repairAcl) {
+    if (fsSync.existsSync(paths.authTokenPath)) {
+      await hardenOwnerOnlyAcl(paths.authTokenPath, false);
+    }
+    if (fsSync.existsSync(paths.dbPath)) {
+      await hardenOwnerOnlyAcl(paths.dbPath, false);
+    }
   }
 
-  // Boot-time DACL verification on BLACKVEIL_HOME, tmp/, and auth.token (if present).
-  const pathsToVerify = [paths.homeDir, paths.tmpDir];
-  if (fsSync.existsSync(paths.authTokenPath)) {
-    pathsToVerify.push(paths.authTokenPath);
-  }
-  await verifyOwnerOnlyAcls(pathsToVerify);
+  // Boot-time DACL verification across all protected BLACKVEIL_HOME targets when present.
+  await verifyOwnerOnlyAcls([
+    paths.homeDir,
+    paths.logsDir,
+    paths.tmpDir,
+    paths.backupsDir,
+    paths.snapshotsDir,
+    paths.worktreesDir,
+    paths.dbPath,
+    paths.authTokenPath,
+  ]);
 
   const sweptTmpEntries = await sweepTmpDir(paths.tmpDir);
 

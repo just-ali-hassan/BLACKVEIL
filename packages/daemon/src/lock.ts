@@ -4,7 +4,11 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { atomicWriteFile, type SecretRedactionFilter } from "@blackveil/core";
-import { hardenOwnerOnlyAcl, verifyOwnerOnlyAcl } from "./security/acl.js";
+import {
+  assertNotSymlinkOrJunction,
+  hardenOwnerOnlyAcl,
+  verifyOwnerOnlyAcl,
+} from "./security/acl.js";
 
 export interface DaemonDiscoveryInfo {
   pid: number;
@@ -125,6 +129,7 @@ export async function acquireDaemonLock(
   instanceId: string,
 ): Promise<DaemonLockHandle> {
   const resolvedLockPath = path.resolve(lockPath);
+  await assertNotSymlinkOrJunction(resolvedLockPath);
   await fs.mkdir(path.dirname(resolvedLockPath), { recursive: true });
 
   if (process.platform === "win32") {
@@ -246,6 +251,7 @@ export async function writeAuthTokenFile(
   token: string,
   redactor: SecretRedactionFilter,
 ): Promise<void> {
+  await assertNotSymlinkOrJunction(authTokenPath);
   redactor.registerSecret(token, "daemon.auth.token");
   await atomicWriteFile(authTokenPath, token);
   await hardenOwnerOnlyAcl(authTokenPath, false);
@@ -259,6 +265,7 @@ export async function writeDaemonDiscoveryFile(
   daemonJsonPath: string,
   info: DaemonDiscoveryInfo,
 ): Promise<void> {
+  await assertNotSymlinkOrJunction(daemonJsonPath);
   await atomicWriteFile(daemonJsonPath, `${JSON.stringify(info, null, 2)}\n`);
   await hardenOwnerOnlyAcl(daemonJsonPath, false);
 }

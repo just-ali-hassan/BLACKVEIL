@@ -220,4 +220,32 @@ describe("SecretRedactionFilter — 3-Layer Synchronous Redaction", () => {
     const autoNonce = wrapUntrustedData({ content: "hello", source: "ocr:notepad" });
     expect(autoNonce.nonce).toMatch(/^[0-9a-f]{8}$/);
   });
+
+  it("redacts Error instances into plain { name, message, code?, stack? } objects without leaking secrets", () => {
+    const filter = new SecretRedactionFilter();
+    const vaultSecret = "bv_err_vault_secret_xyz123";
+    filter.registerSecret(vaultSecret, "err.secret");
+
+    const err = Object.assign(
+      new Error(`Request failed with ${vaultSecret} and sk-proj-abcdefghijklmnopqrstuvwxyz1234`),
+      { code: `ERR_${vaultSecret}` },
+    );
+    err.stack = `Error: ${vaultSecret}\n    at testFn (/path/${vaultSecret}/app.ts:10:5)`;
+
+    const direct = filter.redactValue(err);
+    const plain = direct.value as unknown as Record<string, unknown>;
+    expect(plain).not.toBeInstanceOf(Error);
+    expect(plain.name).toBe("Error");
+    expect(plain.message).toBe(
+      "Request failed with [REDACTED:VAULT_SECRET] and [REDACTED:OPENAI_KEY]",
+    );
+    expect(plain.code).toBe("ERR_[REDACTED:VAULT_SECRET]");
+    expect(plain.stack).toContain("[REDACTED:VAULT_SECRET]");
+    expect(JSON.stringify(plain)).not.toContain(vaultSecret);
+    expect(JSON.stringify(plain)).not.toContain("sk-proj-");
+    expect(direct.count).toBeGreaterThanOrEqual(4);
+
+    const nested = filter.redactValue({ component: "daemon", err });
+    expect(JSON.stringify(nested.value)).not.toContain(vaultSecret);
+  });
 });

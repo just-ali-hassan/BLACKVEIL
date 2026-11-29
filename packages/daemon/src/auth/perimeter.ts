@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { SecretRedactionFilter } from "@blackveil/core";
 import {
   type ApiErrorEnvelope,
@@ -126,17 +126,21 @@ export function buildErrorEnvelope(
   };
 }
 
-function timingSafeBearerMatch(headerValue: string | undefined, expectedTokenBuf: Buffer): boolean {
+function sha256Digest(value: string | Buffer): Buffer {
+  return createHash("sha256").update(value).digest();
+}
+
+function timingSafeBearerMatch(
+  headerValue: string | undefined,
+  expectedTokenDigest: Buffer,
+): boolean {
   if (!headerValue) return false;
   const prefix = "Bearer ";
   if (!headerValue.startsWith(prefix)) return false;
   const supplied = headerValue.slice(prefix.length).trim();
   if (supplied.length === 0) return false;
-  const suppliedBuf = Buffer.from(supplied, "utf8");
-  if (suppliedBuf.length !== expectedTokenBuf.length) {
-    return false;
-  }
-  return timingSafeEqual(suppliedBuf, expectedTokenBuf);
+  const suppliedDigest = sha256Digest(supplied);
+  return timingSafeEqual(suppliedDigest, expectedTokenDigest);
 }
 
 function hasPayload(request: FastifyRequest): boolean {
@@ -175,7 +179,7 @@ export function registerPerimeterAndAuth(
   app: FastifyInstance,
   options: PerimeterMiddlewareOptions,
 ): void {
-  const expectedTokenBuf = Buffer.from(options.authToken, "utf8");
+  const expectedTokenDigest = sha256Digest(options.authToken);
 
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const requestId = generateId("req");
@@ -207,11 +211,13 @@ export function registerPerimeterAndAuth(
     }
 
     const originHeader = request.headers.origin;
-    if (typeof originHeader === "string" && originHeader.length > 0) {
+    if (originHeader !== undefined) {
       const expectedOrigin = `http://127.0.0.1:${boundPort}`;
       const originAllowed =
-        originHeader === expectedOrigin ||
-        (options.devOrigin !== null && originHeader === options.devOrigin);
+        typeof originHeader === "string" &&
+        originHeader.length > 0 &&
+        (originHeader === expectedOrigin ||
+          (options.devOrigin !== null && originHeader === options.devOrigin));
 
       if (!originAllowed) {
         options.logger.auditSecurity({
@@ -248,8 +254,8 @@ export function registerPerimeterAndAuth(
       }
     }
 
-    // Verify Bearer token via crypto.timingSafeEqual
-    if (!timingSafeBearerMatch(request.headers.authorization, expectedTokenBuf)) {
+    // Verify Bearer token via fixed-length SHA-256 + crypto.timingSafeEqual
+    if (!timingSafeBearerMatch(request.headers.authorization, expectedTokenDigest)) {
       options.logger.auditSecurity({
         eventType: "AUTH_FAILED",
         actor: "http_client",

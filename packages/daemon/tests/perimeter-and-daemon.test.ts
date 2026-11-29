@@ -20,9 +20,9 @@ const tempHomes: string[] = [];
 const activeDaemons: BlackveilDaemon[] = [];
 
 async function makeIsolatedHome(): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bv-daemon-test-"));
-  tempHomes.push(dir);
-  return dir;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bv-daemon-test-"));
+  tempHomes.push(root);
+  return path.join(root, "blackveil-home");
 }
 
 function isPidAlive(pid: number): boolean {
@@ -123,6 +123,28 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
     });
     expect(badAuthRes.status).toBe(401);
 
+    // Equal-length wrong token must also fail with 401
+    const equalLenWrong = "x".repeat(daemon.authToken.length);
+    const equalLenRes = await fetch(`${baseUrl}/api/v1/health`, {
+      headers: { Authorization: `Bearer ${equalLenWrong}` },
+    });
+    expect(equalLenRes.status).toBe(401);
+
+    // Empty Origin: "" header must fail closed with 403 INVALID_ORIGIN (raw TCP ensures empty header is transmitted)
+    const emptyOriginRaw = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(daemon.port, "127.0.0.1", () => {
+        sock.write(
+          `GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${daemon.port}\r\nOrigin: \r\nAuthorization: Bearer ${daemon.authToken}\r\nConnection: close\r\n\r\n`,
+        );
+      });
+      const chunks: Buffer[] = [];
+      sock.on("data", (d) => chunks.push(d));
+      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      sock.on("error", reject);
+    });
+    expect(emptyOriginRaw).toContain("403 Forbidden");
+    expect(emptyOriginRaw).toContain('"INVALID_ORIGIN"');
+
     // 3. Invalid Host header -> 403 INVALID_ORIGIN (raw TCP request so Host can be forged)
     const forgedHostRaw = await new Promise<string>((resolve, reject) => {
       const sock = net.connect(daemon.port, "127.0.0.1", () => {
@@ -202,8 +224,44 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
       // Repair via repairAcl=true (blackveil init --repair-acl)
       await bootstrapBlackveilHome({ blackveilHome: home, repairAcl: true });
       await verifyOwnerOnlyAcls([bootstrap.paths.homeDir, bootstrap.paths.tmpDir]);
+
+      // Pre-existing unhardened directory with repairAcl=false must NOT be silently auto-remediated
+      const existingUnhardened = await fs.mkdtemp(path.join(os.tmpdir(), "bv-unhardened-"));
+      tempHomes.push(existingUnhardened);
+      await expect(
+        bootstrapBlackveilHome({ blackveilHome: existingUnhardened, repairAcl: false }),
+      ).rejects.toBeInstanceOf(AclTamperedError);
+
+      // Tampering logs/ subdirectory must also fail boot verification
+      execFileSync("icacls", [bootstrap.paths.logsDir, "/grant", "*S-1-5-32-545:(OI)(CI)R"], {
+        windowsHide: true,
+      });
+      await expect(
+        BlackveilDaemon.start({ blackveilHome: home, port: 0, safeMode: true }),
+      ).rejects.toBeInstanceOf(AclTamperedError);
+      await bootstrapBlackveilHome({ blackveilHome: home, repairAcl: true });
+
+      // Explicit Deny ACE on owner SID must fail verification
+      execFileSync("icacls", [bootstrap.paths.tmpDir, "/deny", `*${userSid}:(OI)(CI)W`], {
+        windowsHide: true,
+      });
+      await expect(verifyOwnerOnlyAcls([bootstrap.paths.tmpDir])).rejects.toBeInstanceOf(
+        AclTamperedError,
+      );
+      await bootstrapBlackveilHome({ blackveilHome: home, repairAcl: true });
+
+      // NTFS junction at BLACKVEIL_HOME or tmp/ must fail closed with AclTamperedError
+      const junctionRoot = await fs.mkdtemp(path.join(os.tmpdir(), "bv-junc-test-"));
+      tempHomes.push(junctionRoot);
+      const targetDir = path.join(junctionRoot, "real-target");
+      const junctionPath = path.join(junctionRoot, "home-junction");
+      await fs.mkdir(targetDir, { recursive: true });
+      execFileSync("cmd", ["/c", "mklink", "/J", junctionPath, targetDir], { windowsHide: true });
+      await expect(
+        bootstrapBlackveilHome({ blackveilHome: junctionPath, repairAcl: true }),
+      ).rejects.toBeInstanceOf(AclTamperedError);
     }
-  }, 20_000);
+  }, 30_000);
 
   it("enforces single-instance probe + exclusive lock and sweeps tmp/ on startup", async () => {
     const home = await makeIsolatedHome();
@@ -339,6 +397,10 @@ describe("blackveild + compiled blackveil-driver.exe Checkpoint 1 E2E", () => {
     daemon.logger.info("test.redaction", `Daemon log token=${tokenCopy} secret=${testSecret}`, {
       nested: { secret: testSecret, token: tokenCopy },
     });
+    const leakedErr = new Error(`Unhandled token=${tokenCopy} secret=${testSecret}`);
+    leakedErr.stack = `Error: ${testSecret}\n    at leak (/src/${tokenCopy}.ts:1:1)`;
+    daemon.logger.error("test.redaction", "Error object redaction check", { err: leakedErr });
+    daemon.logger.pino.error(leakedErr, "Direct pino Error redaction check");
     daemon.logger.writeDriverLine({
       component: "driver.test",
       msg: `Driver line secret=${testSecret} token=${tokenCopy}`,

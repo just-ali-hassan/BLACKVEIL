@@ -37,6 +37,7 @@ import {
   writeDaemonDiscoveryFile,
 } from "./lock.js";
 import { DaemonLogger, type LogLevel, resolveLogLevel } from "./logging/logger.js";
+import { hardenOwnerOnlyAcl } from "./security/acl.js";
 
 const BODY_LIMIT_BYTES = 1024 * 1024; // 1 MB
 
@@ -239,6 +240,7 @@ export class BlackveilDaemon {
         backupsDir: bootstrap.paths.backupsDir,
         redactor,
       });
+      await hardenOwnerOnlyAcl(bootstrap.paths.dbPath, false);
 
       const workspaceRepo = new WorkspaceRepository(db);
       const memoryRepo = new MemoryRepository(db);

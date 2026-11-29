@@ -10,6 +10,7 @@ import {
   BlackveilDaemon,
   bootstrapBlackveilHome,
   getBlackveilHomePaths,
+  hardenOwnerOnlyAcl,
   probeLiveDaemon,
   resolveBlackveilHome,
 } from "@blackveil/daemon";
@@ -200,6 +201,7 @@ export function createCliProgram(io: CliIo): Command {
           runCrashRecovery: false,
         });
         db.close();
+        await hardenOwnerOnlyAcl(bootstrap.paths.dbPath, false);
       }
 
       io.stdout.write(`BLACKVEIL initialized at ${bootstrap.paths.homeDir}\n`);

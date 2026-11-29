@@ -10,9 +10,9 @@ import { buildAutostartTaskXml, runCli } from "../src/index.js";
 const tempHomes: string[] = [];
 
 async function makeTempHome(): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bv-cli-test-"));
-  tempHomes.push(dir);
-  return dir;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bv-cli-test-"));
+  tempHomes.push(root);
+  return path.join(root, "blackveil-home");
 }
 
 async function allocateFreeLoopbackPort(): Promise<number> {

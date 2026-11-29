@@ -467,18 +467,22 @@ export class SecretRedactionFilter {
     let totalCount = 0;
     const seen = new WeakSet<object>();
 
-    const visit = (val: unknown, keyHint: string | undefined, depth: number): unknown => {
-      if (typeof val === "string") {
-        const res = this.redactText(val, keyHint);
-        if (res.count > 0) {
-          totalCount += res.count;
-          for (const [cat, n] of Object.entries(res.categories)) {
-            if (typeof n === "number" && n > 0) {
-              recordCategory(categories, cat as RedactionCategory, n);
-            }
+    const redactStringField = (str: string, keyHint: string | undefined): string => {
+      const res = this.redactText(str, keyHint);
+      if (res.count > 0) {
+        totalCount += res.count;
+        for (const [cat, n] of Object.entries(res.categories)) {
+          if (typeof n === "number" && n > 0) {
+            recordCategory(categories, cat as RedactionCategory, n);
           }
         }
-        return res.text;
+      }
+      return res.text;
+    };
+
+    const visit = (val: unknown, keyHint: string | undefined, depth: number): unknown => {
+      if (typeof val === "string") {
+        return redactStringField(val, keyHint);
       }
 
       if (val === null || typeof val !== "object" || depth > 64) {
@@ -489,6 +493,23 @@ export class SecretRedactionFilter {
         return "[Circular]";
       }
       seen.add(val);
+
+      if (val instanceof Error) {
+        const redactedErr: Record<string, unknown> = {
+          name: redactStringField(val.name, keyHint),
+          message: redactStringField(val.message, keyHint),
+        };
+        const code = (val as { code?: unknown }).code;
+        if (typeof code === "string") {
+          redactedErr.code = redactStringField(code, keyHint);
+        } else if (typeof code === "number") {
+          redactedErr.code = code;
+        }
+        if (typeof val.stack === "string") {
+          redactedErr.stack = redactStringField(val.stack, keyHint);
+        }
+        return redactedErr;
+      }
 
       if (Array.isArray(val)) {
         const cloned = new Array<unknown>(val.length);
