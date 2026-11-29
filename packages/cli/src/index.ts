@@ -1,6 +1,10 @@
 #!/usr/bin/env node
+import fsSync from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { type DaemonBootstrapInfo, getDaemonBootstrapInfo } from "@blackveil/daemon";
 import { BLACKVEIL_API_VERSION } from "@blackveil/shared";
+import { runCli } from "./commands.js";
 
 export interface CliInfo {
   readonly apiVersion: typeof BLACKVEIL_API_VERSION;
@@ -15,4 +19,34 @@ export function getCliInfo(): CliInfo {
     apiVersion: BLACKVEIL_API_VERSION,
     daemon: getDaemonBootstrapInfo(),
   };
+}
+
+export * from "./autostart.js";
+export * from "./commands.js";
+
+function isExecutedDirectly(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) return false;
+  try {
+    const selfPath = fsSync.realpathSync.native(fileURLToPath(import.meta.url));
+    const entryPath = fsSync.realpathSync.native(path.resolve(argv1));
+    return selfPath === entryPath;
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  runCli().catch((err: unknown) => {
+    const commanderErr = err as { code?: string; exitCode?: number };
+    if (
+      commanderErr?.code === "commander.helpDisplayed" ||
+      commanderErr?.code === "commander.version"
+    ) {
+      process.exit(0);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`Error: ${msg}\n`);
+    process.exit(commanderErr?.exitCode ?? 1);
+  });
 }

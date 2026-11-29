@@ -7,12 +7,17 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./rust-driver-rpc": {
+      "types": "./dist/rust-driver-rpc/index.d.ts",
+      "import": "./dist/rust-driver-rpc/index.js"
     }
   },
   "scripts": {
     "build": "tsdown"
   },
   "dependencies": {
+    "@blackveil/core": "workspace:*",
     "@blackveil/shared": "workspace:*"
   }
 }

@@ -5,6 +5,11 @@
     "outDir": "dist",
     "types": ["node"]
   },
-  "references": [{ "path": "../shared" }, { "path": "../daemon" }],
+  "references": [
+    { "path": "../shared" },
+    { "path": "../core" },
+    { "path": "../adapters" },
+    { "path": "../daemon" }
+  ],
   "include": ["src"]
 }

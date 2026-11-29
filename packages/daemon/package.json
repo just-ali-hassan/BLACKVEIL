@@ -13,11 +13,16 @@
     "blackveild": "./dist/index.js"
   },
   "scripts": {
-    "build": "tsdown"
+    "build": "tsdown",
+    "dev": "tsdown && node dist/index.js"
   },
   "dependencies": {
     "@blackveil/adapters": "workspace:*",
     "@blackveil/core": "workspace:*",
-    "@blackveil/shared": "workspace:*"
+    "@blackveil/shared": "workspace:*",
+    "fastify": "^5.12.8",
+    "pino": "^10.4.0",
+    "pino-roll": "^4.0.0",
+    "yaml": "^2.9.1"
   }
 }
