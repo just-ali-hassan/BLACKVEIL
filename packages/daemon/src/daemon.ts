@@ -12,12 +12,15 @@ import {
   ActionLogRepository,
   ContextSyncer,
   DatabaseAdapter,
+  type EffectivePolicy,
+  FileLockManager,
   MemoryRepository,
+  PolicyPipeline,
   PruningScheduler,
   SecretRedactionFilter,
   WorkspaceRepository,
 } from "@blackveil/core";
-import { generateId } from "@blackveil/shared";
+import { generateId, LocksQuerySchema } from "@blackveil/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import {
   buildSuccessEnvelope,
@@ -104,6 +107,7 @@ export class BlackveilDaemon {
   readonly startedAtIso: string;
   readonly config: ConfigYaml;
   readonly policy: PolicyYaml;
+  readonly effectivePolicy: EffectivePolicy;
   readonly agents: AgentsYaml;
   readonly redactor: SecretRedactionFilter;
   readonly logger: DaemonLogger;
@@ -111,6 +115,8 @@ export class BlackveilDaemon {
   readonly workspaceRepo: WorkspaceRepository;
   readonly memoryRepo: MemoryRepository;
   readonly actionLogRepo: ActionLogRepository;
+  readonly fileLockManager: FileLockManager;
+  readonly policyPipeline: PolicyPipeline;
   readonly syncer: ContextSyncer;
   readonly pruner: PruningScheduler;
   readonly authToken: string;
@@ -134,6 +140,7 @@ export class BlackveilDaemon {
     startedAtMs: number;
     config: ConfigYaml;
     policy: PolicyYaml;
+    effectivePolicy: EffectivePolicy;
     agents: AgentsYaml;
     redactor: SecretRedactionFilter;
     logger: DaemonLogger;
@@ -141,6 +148,7 @@ export class BlackveilDaemon {
     workspaceRepo: WorkspaceRepository;
     memoryRepo: MemoryRepository;
     actionLogRepo: ActionLogRepository;
+    fileLockManager: FileLockManager;
     syncer: ContextSyncer;
     pruner: PruningScheduler;
     authToken: string;
@@ -159,6 +167,7 @@ export class BlackveilDaemon {
     this.startedAtIso = new Date(params.startedAtMs).toISOString();
     this.config = params.config;
     this.policy = params.policy;
+    this.effectivePolicy = params.effectivePolicy;
     this.agents = params.agents;
     this.redactor = params.redactor;
     this.logger = params.logger;
@@ -166,6 +175,7 @@ export class BlackveilDaemon {
     this.workspaceRepo = params.workspaceRepo;
     this.memoryRepo = params.memoryRepo;
     this.actionLogRepo = params.actionLogRepo;
+    this.fileLockManager = params.fileLockManager;
     this.syncer = params.syncer;
     this.pruner = params.pruner;
     this.authToken = params.authToken;
@@ -176,6 +186,20 @@ export class BlackveilDaemon {
     this.localOnlyLocked = params.localOnlyLocked;
     this.app = params.app;
     this.options = params.options;
+    this.policyPipeline = new PolicyPipeline({
+      fileLockManager: params.fileLockManager,
+      redactor: params.redactor,
+      actionLogRepo: params.actionLogRepo,
+      getDaemonState: () => ({
+        mode: this.daemonMode,
+        localOnly: this.localOnly,
+        daemonPort: this.boundPort,
+        blackveilHome: this.paths.homeDir,
+        features: this.config.features,
+      }),
+      getEffectivePolicy: () => this.effectivePolicy,
+      getWorkspace: (workspaceId) => this.workspaceRepo.getById(workspaceId),
+    });
   }
 
   get port(): number {
@@ -245,6 +269,7 @@ export class BlackveilDaemon {
       const workspaceRepo = new WorkspaceRepository(db);
       const memoryRepo = new MemoryRepository(db);
       const actionLogRepo = new ActionLogRepository(db);
+      const fileLockManager = new FileLockManager(db);
       logger.attachActionLogRepository(actionLogRepo);
 
       syncer = new ContextSyncer(db, workspaceRepo);
@@ -271,6 +296,7 @@ export class BlackveilDaemon {
         startedAtMs,
         config: bootstrap.config,
         policy: bootstrap.policy,
+        effectivePolicy: bootstrap.effectivePolicy,
         agents: bootstrap.agents,
         redactor,
         logger,
@@ -278,6 +304,7 @@ export class BlackveilDaemon {
         workspaceRepo,
         memoryRepo,
         actionLogRepo,
+        fileLockManager,
         syncer,
         pruner,
         authToken,
@@ -613,6 +640,41 @@ export class BlackveilDaemon {
         local_only: this.localOnly,
         local_only_locked: this.localOnlyLocked,
         last_panic_receipt: this.lastPanicReceipt,
+      });
+    });
+
+    // 3b. Active unexpired file lease locks (Web / CLI)
+    this.app.get("/api/v1/locks", async (request) => {
+      const queryParse = LocksQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid query parameters: ${queryParse.error.message}`,
+        );
+      }
+
+      const now = Date.now();
+      const active = this.fileLockManager.listActiveLocks({
+        ...(queryParse.data.workspace_id !== undefined
+          ? { workspaceId: queryParse.data.workspace_id }
+          : {}),
+        now,
+      });
+
+      const locks = active.map((lock) => ({
+        canonical_path: lock.canonicalPath,
+        span_id: lock.spanId,
+        workspace_id: lock.workspaceId,
+        agent_id: lock.agentId,
+        mode: lock.mode,
+        acquired_at: new Date(lock.acquiredAt).toISOString(),
+        expires_at: new Date(lock.expiresAt).toISOString(),
+        expires_in_ms: Math.max(0, lock.expiresAt - now),
+      }));
+
+      return buildSuccessEnvelope(request, {
+        locks,
+        count: locks.length,
       });
     });
 

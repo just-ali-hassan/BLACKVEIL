@@ -8,9 +8,17 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./locks": {
+      "types": "./dist/locks.d.ts",
+      "import": "./dist/locks.js"
+    },
     "./memory": {
       "types": "./dist/memory.d.ts",
       "import": "./dist/memory.js"
+    },
+    "./policy": {
+      "types": "./dist/policy.d.ts",
+      "import": "./dist/policy.js"
     },
     "./redaction": {
       "types": "./dist/redaction.d.ts",

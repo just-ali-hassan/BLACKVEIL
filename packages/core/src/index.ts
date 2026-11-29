@@ -33,6 +33,8 @@ export function getCoreMetadata(): CoreHealthMetadata {
 }
 
 export * from "./internal/atomic-fs.js";
+export * from "./locks/index.js";
 export * from "./memory/index.js";
+export * from "./policy/index.js";
 export * from "./redaction/index.js";
 export * from "./sync/index.js";

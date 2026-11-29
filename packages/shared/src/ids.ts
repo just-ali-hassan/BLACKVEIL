@@ -111,8 +111,11 @@ export function createMonotonicUlidFactory(
       lastTime = now;
       fillRandomDigits(lastRandom);
     } else {
+      // Increment within the first 6 random digits (`lastRandom[0..5]`) and re-randomize
+      // `lastRandom[6..15]` so both full ULIDs remain strictly monotonic AND 12-char
+      // `short_id` (`ulid.slice(4, 16)`) stays collision-free within the same millisecond.
       let carried = false;
-      for (let i = ULID_RANDOM_LEN - 1; i >= 0; i--) {
+      for (let i = 5; i >= 0; i--) {
         const current = lastRandom[i] ?? 0;
         if (current < 31) {
           lastRandom[i] = current + 1;
@@ -124,6 +127,10 @@ export function createMonotonicUlidFactory(
       if (!carried) {
         lastTime += 1;
         fillRandomDigits(lastRandom);
+      } else {
+        const tail = new Uint8Array(ULID_RANDOM_LEN - 6);
+        fillRandomDigits(tail);
+        lastRandom.set(tail, 6);
       }
     }
 

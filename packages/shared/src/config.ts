@@ -79,18 +79,63 @@ export type ConfigYaml = z.infer<typeof ConfigYamlSchema>;
 
 export const TrustPresetSchema = z.enum(["strict", "balanced", "dev_fast"]);
 
+export type TrustPreset = z.infer<typeof TrustPresetSchema>;
+
+function validateBlacklistEntries(
+  entries: readonly string[],
+  field: "paths" | "windows" | "domains",
+  ctx: z.RefinementCtx,
+): void {
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i] ?? "";
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: [field, i],
+        message: "Blacklist entry must not be blank",
+      });
+      continue;
+    }
+    if (trimmed.includes("\0")) {
+      ctx.addIssue({
+        code: "custom",
+        path: [field, i],
+        message: "Blacklist entry must not contain null bytes",
+      });
+      continue;
+    }
+    if (trimmed.startsWith("!")) {
+      ctx.addIssue({
+        code: "custom",
+        path: [field, i],
+        message:
+          "Negation/allow-override patterns ('!...') are forbidden: policy.yaml blacklists are strictly monotonic",
+      });
+    }
+  }
+}
+
+export const PolicyBlacklistsSchema = z
+  .object({
+    paths: z.array(z.string().min(1)).default([]),
+    windows: z.array(z.string().min(1)).default([]),
+    domains: z.array(z.string().min(1)).default([]),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    validateBlacklistEntries(val.paths, "paths", ctx);
+    validateBlacklistEntries(val.windows, "windows", ctx);
+    validateBlacklistEntries(val.domains, "domains", ctx);
+  });
+
+export type PolicyBlacklists = z.infer<typeof PolicyBlacklistsSchema>;
+
 export const PolicyYamlSchema = z
   .object({
     version: z.literal(1),
     default_trust_preset: TrustPresetSchema.default("balanced"),
-    blacklists: z
-      .object({
-        paths: z.array(z.string().min(1)).default([]),
-        windows: z.array(z.string().min(1)).default([]),
-        domains: z.array(z.string().min(1)).default([]),
-      })
-      .strict()
-      .default({ paths: [], windows: [], domains: [] }),
+    blacklists: PolicyBlacklistsSchema.default({ paths: [], windows: [], domains: [] }),
   })
   .strict();
 
