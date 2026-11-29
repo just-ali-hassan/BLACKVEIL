@@ -286,7 +286,8 @@ impl ProcessSupervisor for WindowsProcessSupervisor {
         );
 
         // 7. Start stdout / stderr (or PTY output) reader threads and process exit waiter.
-        spawn_output_reader(
+        let mut reader_handles = Vec::with_capacity(2);
+        if let Some(h) = spawn_output_reader(
             Arc::clone(&tracked),
             spawn_artifacts.stdout_read,
             if params.pty {
@@ -295,18 +296,23 @@ impl ProcessSupervisor for WindowsProcessSupervisor {
                 ProcOutputStream::Stdout
             },
             self.writer.clone(),
-        );
-        if let Some(stderr_read) = spawn_artifacts.stderr_read {
-            spawn_output_reader(
+        ) {
+            reader_handles.push(h);
+        }
+        if let Some(stderr_read) = spawn_artifacts.stderr_read
+            && let Some(h) = spawn_output_reader(
                 Arc::clone(&tracked),
                 stderr_read,
                 ProcOutputStream::Stderr,
                 self.writer.clone(),
-            );
+            )
+        {
+            reader_handles.push(h);
         }
         spawn_exit_waiter(
             Arc::clone(&tracked),
             Arc::clone(&self.jobs),
+            reader_handles,
             self.writer.clone(),
         );
 
@@ -346,11 +352,15 @@ impl ProcessSupervisor for WindowsProcessSupervisor {
             bytes_written = bytes.len();
         }
 
-        if params.close_stdin {
-            // Dropping the OwnedHandle-backed `File` closes the pipe write end immediately,
-            // delivering EOF to the child process.
-            let _ = guard.take();
-        }
+        // Take and close the write end outside the mutex lock so EOF is delivered immediately
+        // after flush without holding `job.stdin_write` across handle close.
+        let closed_handle = if params.close_stdin {
+            guard.take()
+        } else {
+            None
+        };
+        drop(guard);
+        drop(closed_handle);
 
         Ok(ProcWriteStdinResult { bytes_written })
     }
@@ -694,10 +704,10 @@ fn spawn_output_reader(
     mut file: File,
     stream: ProcOutputStream,
     writer: WriterChannels,
-) {
+) -> Option<thread::JoinHandle<()>> {
     let job_id_for_log = job.job_id.clone();
     let thread_name = format!("bv-proc-out-{job_id_for_log}");
-    if let Err(err) = thread::Builder::new().name(thread_name).spawn(move || {
+    match thread::Builder::new().name(thread_name).spawn(move || {
         let mut buf = vec![0u8; PIPE_READ_CHUNK_BYTES];
         loop {
             match file.read(&mut buf) {
@@ -731,13 +741,18 @@ fn spawn_output_reader(
             }
         }
     }) {
-        warn!(job_id = %job_id_for_log, error = %err, "failed to spawn proc output reader thread");
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            warn!(job_id = %job_id_for_log, error = %err, "failed to spawn proc output reader thread");
+            None
+        }
     }
 }
 
 fn spawn_exit_waiter(
     job: Arc<TrackedJob>,
     jobs_map: Arc<Mutex<HashMap<String, Arc<TrackedJob>>>>,
+    reader_handles: Vec<thread::JoinHandle<()>>,
     writer: WriterChannels,
 ) {
     let job_id_for_log = job.job_id.clone();
@@ -767,6 +782,12 @@ fn spawn_exit_waiter(
         }
         if let Ok(mut job_guard) = job.job_handle.lock() {
             let _ = job_guard.take();
+        }
+
+        // Wait for stdout/stderr reader threads to drain any buffered pipe output
+        // before emitting `driver.job_exited`.
+        for handle in reader_handles {
+            let _ = handle.join();
         }
 
         let killed_by = job
@@ -1010,7 +1031,9 @@ mod tests {
 
     #[test]
     fn pipe_spawn_write_stdin_and_close_eof() {
-        let (p_tx, _p_rx) = bounded(32);
+        use crossbeam_channel::select;
+
+        let (p_tx, p_rx) = bounded(32);
         let (s_tx, s_rx) = bounded(64);
         let supervisor = WindowsProcessSupervisor::new(WriterChannels {
             priority_tx: p_tx,
@@ -1022,14 +1045,22 @@ mod tests {
                 span_id: "spn_stdin_test".to_owned(),
                 cmd: "powershell.exe".to_owned(),
                 args: vec![
+                    "-NoLogo".to_owned(),
                     "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-InputFormat".to_owned(),
+                    "Text".to_owned(),
                     "-Command".to_owned(),
-                    "$line = [Console]::In.ReadToEnd(); Write-Output \"GOT:$line\"".to_owned(),
+                    "$line = [Console]::In.ReadToEnd(); [Console]::Out.WriteLine(\"GOT:$line\")"
+                        .to_owned(),
                 ],
                 cwd: std::env::temp_dir().to_string_lossy().into_owned(),
                 env_allowlist: vec![
                     "PATH".to_owned(),
                     "SystemRoot".to_owned(),
+                    "SystemDrive".to_owned(),
+                    "WINDIR".to_owned(),
+                    "COMSPEC".to_owned(),
                     "TEMP".to_owned(),
                     "TMP".to_owned(),
                 ],
@@ -1050,24 +1081,74 @@ mod tests {
             .expect("write_stdin with close_stdin should succeed");
         assert_eq!(written.bytes_written, 10);
 
-        let mut collected = String::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(OutboundFrame::Notification(notif)) =
-                s_rx.recv_timeout(Duration::from_millis(200))
-                && notif.method == "driver.proc_output"
-            {
-                if let Some(chunk) = notif.params.get("chunk").and_then(|v| v.as_str()) {
-                    collected.push_str(chunk);
-                }
-                if collected.contains("GOT:hello-pipe") {
-                    break;
-                }
+        let mut stdout_collected = String::new();
+        let mut stderr_collected = String::new();
+        let mut observed_frames = Vec::new();
+        let mut exit_info: Option<String> = None;
+        let mut post_exit_deadline: Option<Instant> = None;
+        let overall_deadline = Instant::now() + Duration::from_secs(25);
+
+        loop {
+            if stdout_collected.contains("GOT:hello-pipe") {
+                break;
+            }
+            let now = Instant::now();
+            let active_deadline = match post_exit_deadline {
+                Some(d) => d.min(overall_deadline),
+                None => overall_deadline,
+            };
+            if now >= active_deadline {
+                break;
+            }
+
+            let step = (active_deadline - now).min(Duration::from_millis(200));
+            select! {
+                recv(s_rx) -> msg => match msg {
+                    Ok(OutboundFrame::Notification(notif)) if notif.method == "driver.proc_output" => {
+                        let stream = notif
+                            .params
+                            .get("stream")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        let chunk = notif
+                            .params
+                            .get("chunk")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        if stream == "stderr" {
+                            stderr_collected.push_str(&chunk);
+                        } else {
+                            stdout_collected.push_str(&chunk);
+                        }
+                        observed_frames.push(format!("{stream}:{chunk:?}"));
+                    }
+                    Ok(other) => {
+                        observed_frames.push(format!("other_standard:{other:?}"));
+                    }
+                    Err(_) => break,
+                },
+                recv(p_rx) -> msg => match msg {
+                    Ok(OutboundFrame::Notification(notif)) if notif.method == "driver.job_exited" => {
+                        exit_info = Some(notif.params.to_string());
+                        // Allow pending stdout/stderr reader frames to flush after process exit.
+                        if post_exit_deadline.is_none() {
+                            post_exit_deadline = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                    }
+                    Ok(other) => {
+                        observed_frames.push(format!("other_priority:{other:?}"));
+                    }
+                    Err(_) => {}
+                },
+                default(step) => {}
             }
         }
+
         assert!(
-            collected.contains("GOT:hello-pipe"),
-            "expected GOT:hello-pipe in stdout, got: {collected:?}"
+            stdout_collected.contains("GOT:hello-pipe"),
+            "expected GOT:hello-pipe in stdout, got: {stdout_collected:?} (stderr={stderr_collected:?}, exit_info={exit_info:?}, frames={observed_frames:?})"
         );
     }
 }
