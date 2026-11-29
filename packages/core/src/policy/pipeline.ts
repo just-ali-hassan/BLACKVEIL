@@ -9,6 +9,7 @@ import {
   type RiskTier,
   type TrustPreset,
 } from "@blackveil/shared";
+import { computeApprovalActionHash } from "../approvals/action-hash.js";
 import type { FileLockManager, FileLockRecord } from "../locks/file-lock-manager.js";
 import type { ActionLogRepository } from "../memory/repositories/action-log-repository.js";
 import {
@@ -130,6 +131,8 @@ export interface PolicyToolDescriptor<TInput, TOutput> {
 
 export interface Tier3GateRequest {
   readonly toolName: string;
+  readonly args: unknown;
+  readonly actionHash: string;
   readonly context: CallContext;
   readonly riskTrigger: string;
   readonly reversibility: Reversibility;
@@ -142,17 +145,28 @@ export interface Tier3GateRequest {
 }
 
 export type Tier3GateDecision =
-  | { readonly decision: "approved_once" }
-  | { readonly decision: "approved_for_trace" }
+  | { readonly decision: "approved_once"; readonly approvedActionHash?: string }
+  | { readonly decision: "approved_for_trace"; readonly approvedActionHash?: string }
   | { readonly decision: "denied"; readonly note?: string }
-  | { readonly decision: "timeout" };
+  | { readonly decision: "timeout" }
+  | { readonly decision: "revoked" };
 
 export type Tier3GateHook = (req: Tier3GateRequest) => Promise<Tier3GateDecision>;
+
+export type TraceGrantLookup = (params: {
+  readonly context: CallContext;
+  readonly toolName: string;
+  readonly canonicalPaths: readonly CanonicalPathResult[];
+  readonly canonicalUrls: readonly CanonicalUrlResult[];
+  readonly shellCommand: string | null;
+  readonly actionHash: string;
+}) => boolean;
 
 export interface PreMutationSnapshotContext {
   readonly toolName: string;
   readonly context: CallContext;
   readonly riskTier: RiskTier;
+  readonly workspaceRoot?: string;
   readonly canonicalPaths: readonly CanonicalPathResult[];
   readonly acquiredLocks: readonly FileLockRecord[];
 }
@@ -181,6 +195,7 @@ export interface PolicyPipelineDeps {
   readonly getEffectivePolicy: () => EffectivePolicy;
   readonly getWorkspace?: (workspaceId: string) => WorkspaceRecord | null;
   readonly tier3GateHook?: Tier3GateHook;
+  readonly hasTraceGrant?: TraceGrantLookup;
   readonly snapshotHook?: SnapshotHook;
   readonly driverWindowMetaResolver?: DriverWindowMetaResolver;
   readonly onSpanFinalize?: (receipt: SpanFinalizeReceipt) => void;
@@ -281,11 +296,7 @@ export class PolicyPipeline {
       const validatedInput = this.runStage2Validation(descriptor, rawInput);
 
       // Resolve workspace & preset
-      const workspace =
-        parsedContext.workspace_id !== null && this.deps.getWorkspace
-          ? this.deps.getWorkspace(parsedContext.workspace_id)
-          : null;
-      const effectivePreset: TrustPreset = workspace?.trustPreset ?? parsedContext.trust_preset;
+      let { workspace, effectivePreset } = this.resolveWorkspaceAndPreset(parsedContext);
       const effectivePolicy = this.deps.getEffectivePolicy();
       const daemonState = this.deps.getDaemonState();
 
@@ -309,53 +320,50 @@ export class PolicyPipeline {
       );
 
       // Stage 5: 3-Tier Policy Classifier + Taint Escalation
-      const rawDecision = descriptor.classifyRisk({
-        input: validatedInput,
-        trustPreset: effectivePreset,
-        ...(stage3.workspaceRoot !== undefined ? { workspaceRoot: stage3.workspaceRoot } : {}),
-        canonicalPaths: stage3.canonicalPaths,
-        canonicalUrls: stage3.canonicalUrls,
-        canonicalWindows: stage3.canonicalWindows,
-        shell: stage3.shell,
+      let stage5 = this.runStage5Classification(
+        descriptor,
+        validatedInput,
+        effectivePreset,
+        stage3,
         isOutsideWorkspace,
-      });
-
-      let baseTier: RiskTier = rawDecision.baseTier;
-      let riskTrigger = rawDecision.riskTrigger;
-      const reversibility = rawDecision.reversibility ?? descriptor.reversibility;
-
-      if (stage3.shell && stage3.shell.riskTier === 3) {
-        baseTier = 3;
-        riskTrigger = riskTrigger ?? stage3.shell.triggers[0] ?? "SHELL_TIER3";
-      }
-      if (isOutsideWorkspace && descriptor.category === "fs" && baseTier < 3) {
-        baseTier = 3;
-        riskTrigger = riskTrigger ?? "OUTSIDE_ROOT_FS";
-      }
-
-      const taintEval = evaluateTaintAndTraceGrantPolicy({
-        baseTier,
-        isMutation: descriptor.isMutation,
-        reversibility,
-        ...(riskTrigger !== undefined ? { riskTrigger } : {}),
-        context: parsedContext,
-      });
-
-      finalTier = taintEval.effectiveTier;
-      if (taintEval.escalatedByTaint && !riskTrigger) {
-        riskTrigger = "TAINTED_MUTATION";
-      }
+        parsedContext,
+      );
+      let rawDecision = stage5.rawDecision;
+      let riskTrigger = stage5.riskTrigger;
+      const preReversibility = stage5.reversibility;
+      let taintEval = stage5.taintEval;
+      finalTier = stage5.finalTier;
 
       // Stage 6: Tier-3 Approval Gate (Zero Locks Held) + Fast TOCTOU Re-Check
       if (finalTier === 3) {
+        const preCanonicalPathStrings = stage3.canonicalPaths.map((p) => p.canonicalPath);
+        const preShellCommand = stage3.shell?.ast.rawCommand ?? null;
+        const preActionHash = computeApprovalActionHash({
+          toolName: descriptor.toolName,
+          args: validatedInput,
+          canonicalPaths: preCanonicalPathStrings,
+          workspaceId: parsedContext.workspace_id,
+          canonicalWindows: stage3.canonicalWindows,
+          trustPreset: effectivePreset,
+        });
+
         const coveredByTraceGrant =
           taintEval.allowApproveForTrace &&
-          this.hasMatchingTraceGrant(
+          (this.hasMatchingTraceGrant(
             parsedContext,
             descriptor.toolName,
             stage3.canonicalPaths,
             stage3.canonicalUrls,
-          );
+          ) ||
+            (this.deps.hasTraceGrant?.({
+              context: parsedContext,
+              toolName: descriptor.toolName,
+              canonicalPaths: stage3.canonicalPaths,
+              canonicalUrls: stage3.canonicalUrls,
+              shellCommand: preShellCommand,
+              actionHash: preActionHash,
+            }) ??
+              false));
 
         if (!coveredByTraceGrant) {
           if (!this.deps.tier3GateHook) {
@@ -375,17 +383,26 @@ export class PolicyPipeline {
 
           const gateDecision = await this.deps.tier3GateHook({
             toolName: descriptor.toolName,
+            args: validatedInput,
+            actionHash: preActionHash,
             context: parsedContext,
             riskTrigger: riskTrigger ?? "TIER3_POLICY",
-            reversibility,
+            reversibility: preReversibility,
             allowApproveForTrace: taintEval.allowApproveForTrace,
             untrustedSource: taintEval.untrustedSource,
             reason: rawDecision.reason,
-            canonicalPaths: stage3.canonicalPaths.map((p) => p.canonicalPath),
+            canonicalPaths: preCanonicalPathStrings,
             canonicalUrls: stage3.canonicalUrls.map((u) => u.href),
-            shellCommand: stage3.shell?.ast.rawCommand ?? null,
+            shellCommand: preShellCommand,
           });
 
+          if (gateDecision.decision === "revoked") {
+            throw new PolicyGuardError(
+              "PANIC_HALT_ACTIVE",
+              `Tier 3 approval revoked by panic halt for '${descriptor.toolName}'`,
+              { stage: 6 },
+            );
+          }
           if (gateDecision.decision === "denied") {
             finalStatus = "denied";
             throw new PolicyGuardError(
@@ -407,14 +424,17 @@ export class PolicyPipeline {
           if (gateDecision.decision === "approved_for_trace") {
             assertApproveForTraceAllowed({
               context: parsedContext,
-              reversibility,
+              reversibility: preReversibility,
               ...(riskTrigger !== undefined ? { riskTrigger } : {}),
             });
           }
 
-          // Fast Post-Approval TOCTOU Re-Check (Stages 1 state + Stages 3-4)
+          // Fast Post-Approval TOCTOU Re-Check (Stages 1 state + Workspace + Stages 3-5 + action_hash drift)
           const postState = this.deps.getDaemonState();
           this.assertDaemonRuntimePermits(descriptor, postState, 6);
+          const postWorkspaceResolved = this.resolveWorkspaceAndPreset(parsedContext);
+          workspace = postWorkspaceResolved.workspace;
+          effectivePreset = postWorkspaceResolved.effectivePreset;
           const postPolicy = this.deps.getEffectivePolicy();
           stage3 = await this.runStage3Canonicalization(
             descriptor,
@@ -430,6 +450,61 @@ export class PolicyPipeline {
             postState,
           );
           isOutsideWorkspace = postScope.isOutsideWorkspace;
+
+          stage5 = this.runStage5Classification(
+            descriptor,
+            validatedInput,
+            effectivePreset,
+            stage3,
+            isOutsideWorkspace,
+            parsedContext,
+          );
+          rawDecision = stage5.rawDecision;
+          riskTrigger = stage5.riskTrigger;
+          taintEval = stage5.taintEval;
+          finalTier = stage5.finalTier;
+
+          if (stage5.reversibility !== preReversibility) {
+            throw new PolicyGuardError(
+              "POLICY_DENIED",
+              `Post-approval TOCTOU drift detected for '${descriptor.toolName}': reversibility changed`,
+              { stage: 6 },
+            );
+          }
+          if (gateDecision.decision === "approved_for_trace") {
+            assertApproveForTraceAllowed({
+              context: parsedContext,
+              reversibility: stage5.reversibility,
+              ...(riskTrigger !== undefined ? { riskTrigger } : {}),
+            });
+          }
+
+          const postCanonicalPathStrings = stage3.canonicalPaths.map((p) => p.canonicalPath);
+          const postActionHash = computeApprovalActionHash({
+            toolName: descriptor.toolName,
+            args: validatedInput,
+            canonicalPaths: postCanonicalPathStrings,
+            workspaceId: parsedContext.workspace_id,
+            canonicalWindows: stage3.canonicalWindows,
+            trustPreset: effectivePreset,
+          });
+          if (
+            postActionHash !== preActionHash ||
+            (gateDecision.approvedActionHash !== undefined &&
+              gateDecision.approvedActionHash !== postActionHash)
+          ) {
+            throw new PolicyGuardError(
+              "POLICY_DENIED",
+              `Post-approval TOCTOU drift detected for '${descriptor.toolName}': action_hash mismatch`,
+              {
+                stage: 6,
+                details: {
+                  expected_action_hash: preActionHash,
+                  actual_action_hash: postActionHash,
+                },
+              },
+            );
+          }
         }
       }
 
@@ -461,6 +536,7 @@ export class PolicyPipeline {
           toolName: descriptor.toolName,
           context: parsedContext,
           riskTier: finalTier,
+          ...(stage3.workspaceRoot !== undefined ? { workspaceRoot: stage3.workspaceRoot } : {}),
           canonicalPaths: stage3.canonicalPaths,
           acquiredLocks,
         });
@@ -951,6 +1027,72 @@ export class PolicyPipeline {
     return { isOutsideWorkspace };
   }
 
+  private resolveWorkspaceAndPreset(parsedContext: CallContext): {
+    workspace: WorkspaceRecord | null;
+    effectivePreset: TrustPreset;
+  } {
+    const workspace =
+      parsedContext.workspace_id !== null && this.deps.getWorkspace
+        ? this.deps.getWorkspace(parsedContext.workspace_id)
+        : null;
+    const effectivePreset: TrustPreset = workspace?.trustPreset ?? parsedContext.trust_preset;
+    return { workspace, effectivePreset };
+  }
+
+  private runStage5Classification<TInput, TOutput>(
+    descriptor: PolicyToolDescriptor<TInput, TOutput>,
+    validatedInput: TInput,
+    effectivePreset: TrustPreset,
+    stage3: CanonicalizedStage3Result,
+    isOutsideWorkspace: boolean,
+    parsedContext: CallContext,
+  ) {
+    const rawDecision = descriptor.classifyRisk({
+      input: validatedInput,
+      trustPreset: effectivePreset,
+      ...(stage3.workspaceRoot !== undefined ? { workspaceRoot: stage3.workspaceRoot } : {}),
+      canonicalPaths: stage3.canonicalPaths,
+      canonicalUrls: stage3.canonicalUrls,
+      canonicalWindows: stage3.canonicalWindows,
+      shell: stage3.shell,
+      isOutsideWorkspace,
+    });
+
+    let baseTier: RiskTier = rawDecision.baseTier;
+    let riskTrigger = rawDecision.riskTrigger;
+    const reversibility = rawDecision.reversibility ?? descriptor.reversibility;
+
+    if (stage3.shell && stage3.shell.riskTier === 3) {
+      baseTier = 3;
+      riskTrigger = riskTrigger ?? stage3.shell.triggers[0] ?? "SHELL_TIER3";
+    }
+    if (isOutsideWorkspace && descriptor.category === "fs" && baseTier < 3) {
+      baseTier = 3;
+      riskTrigger = riskTrigger ?? "OUTSIDE_ROOT_FS";
+    }
+
+    const taintEval = evaluateTaintAndTraceGrantPolicy({
+      baseTier,
+      isMutation: descriptor.isMutation,
+      reversibility,
+      ...(riskTrigger !== undefined ? { riskTrigger } : {}),
+      context: parsedContext,
+    });
+
+    if (taintEval.escalatedByTaint && !riskTrigger) {
+      riskTrigger = "TAINTED_MUTATION";
+    }
+
+    return {
+      rawDecision,
+      baseTier,
+      riskTrigger,
+      reversibility,
+      taintEval,
+      finalTier: taintEval.effectiveTier,
+    };
+  }
+
   private hasMatchingTraceGrant(
     ctx: CallContext,
     toolName: string,
@@ -964,19 +1106,30 @@ export class PolicyPipeline {
       if (grant.tool_name !== toolName || grant.reversibility === "irreversible") {
         return false;
       }
+      if (grant.path_pattern === undefined && grant.domain_pattern === undefined) {
+        return false;
+      }
       if (grant.path_pattern !== undefined) {
+        if (canonicalPaths.length === 0) return false;
         const patternLower = grant.path_pattern.replace(/\\/g, "/").toLowerCase();
         const allMatch = canonicalPaths.every(
           (p) => p.posixLower === patternLower || p.posixLower.startsWith(`${patternLower}/`),
         );
         if (!allMatch) return false;
+      } else if (canonicalPaths.length > 0) {
+        // Grant has no path scope — cannot cover a call targeting specific paths.
+        return false;
       }
       if (grant.domain_pattern !== undefined) {
+        if (canonicalUrls.length === 0) return false;
         const domainLower = grant.domain_pattern.toLowerCase();
         const allMatch = canonicalUrls.every(
           (u) => u.hostname === domainLower || u.hostname.endsWith(`.${domainLower}`),
         );
         if (!allMatch) return false;
+      } else if (canonicalUrls.length > 0) {
+        // Grant has no URL scope — cannot cover a call targeting specific URLs.
+        return false;
       }
       return true;
     });

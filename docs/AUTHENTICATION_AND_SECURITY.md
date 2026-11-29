@@ -56,7 +56,7 @@
   - `32` bytes (`256-bit` base64url), stored strictly in `blackveild` RAM (never written to disk, `brain.db`, or Toast XML) with a **`30 s` TTL** and a hard cap of **`64` active tickets** (evicting oldest on overflow).
   - Atomically deleted on first lookup in `GET /auth/callback` (replay or expiry returns `401 TICKET_INVALID`).
 - **Browser Session Cookie (`bv_session`):**
-  - Attributes: `HttpOnly; SameSite=Strict; Path=/; Max-Age=86400` (`Secure` omitted for plain-HTTP `127.0.0.1` loopback; compensated by strict `Host`/`Origin`/`Sec-Fetch-Site` + `X-Blackveil-Client: web` checks).
+  - Attributes: `HttpOnly; SameSite=Strict; Path=/; Max-Age=86400` (`Secure` omitted for plain-HTTP `127.0.0.1` loopback; compensated by strict `Host`/`Origin`/`Sec-Fetch-Site` + session-bound `X-Blackveil-Csrf` checks on all state-changing mutations).
   - Format: `v1.<payload_b64url>.<hmac_sha256_b64url>` where payload is `{ "instance_id": "<ulid>", "session_id": "<16-byte-b64url>", "iat": <epoch_s>, "exp": <epoch_s> }` (`24 h` max TTL).
   - Signed by an ephemeral 32-byte (`256-bit`) in-memory HMAC-SHA256 key generated at `blackveild` boot (restarting the daemon automatically invalidates all browser sessions). Verified via `crypto.timingSafeEqual`, `instance_id` equality, `exp` check, and an in-memory logout revocation set populated by `POST /api/v1/auth/logout`.
 

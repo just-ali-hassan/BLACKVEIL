@@ -10,24 +10,46 @@ import {
 } from "@blackveil/adapters";
 import {
   ActionLogRepository,
+  ApprovalManager,
+  type ApprovalRecord,
   ContextSyncer,
+  canonicalizeTargetPath,
   DatabaseAdapter,
   type EffectivePolicy,
   FileLockManager,
+  isPathWithinRoot,
   MemoryRepository,
   PolicyPipeline,
   PruningScheduler,
   SecretRedactionFilter,
+  SnapshotManager,
+  type SnapshotRecord,
   WorkspaceRepository,
 } from "@blackveil/core";
-import { generateId, LocksQuerySchema } from "@blackveil/shared";
+import {
+  ApprovalDecideBodySchema,
+  type ApprovalDto,
+  ApprovalsQuerySchema,
+  AuthCallbackQuerySchema,
+  AuthSessionExchangeBodySchema,
+  AuthTicketMintBodySchema,
+  generateId,
+  LocksQuerySchema,
+  type SnapshotDto,
+  SnapshotPinBodySchema,
+  SnapshotRollbackBodySchema,
+  SnapshotsQuerySchema,
+} from "@blackveil/shared";
 import Fastify, { type FastifyInstance } from "fastify";
+import { ApprovalToastBridge, type BrowserUrlOpener } from "./approvals/toast-bridge.js";
 import {
   buildSuccessEnvelope,
   HttpApiError,
   registerPerimeterAndAuth,
+  requireCliBearer,
   resolveDevOrigin,
 } from "./auth/perimeter.js";
+import { LoopbackAuthService } from "./auth/session.js";
 import { type BlackveilHomePaths, bootstrapBlackveilHome } from "./bootstrap.js";
 import type { AgentsYaml, ConfigYaml, PolicyYaml } from "./config/schemas.js";
 import {
@@ -68,6 +90,11 @@ export interface StartDaemonOptions {
   driverPingIntervalMs?: number;
   driverPingTimeoutMs?: number;
   registerHotkey?: boolean;
+  ticketTtlMs?: number;
+  approvalTtlMs?: number;
+  sessionRateLimitPerMin?: number;
+  callbackRateLimitPerMin?: number;
+  openBrowserUrl?: BrowserUrlOpener;
   onShutdownRequested?: () => void;
 }
 
@@ -96,6 +123,45 @@ function readPackageVersion(): string {
   }
 }
 
+function toApprovalDto(rec: ApprovalRecord): ApprovalDto {
+  return {
+    approval_id: rec.approvalId,
+    trace_id: rec.traceId,
+    span_id: rec.spanId,
+    agent_id: rec.agentId,
+    risk_trigger: rec.riskTrigger,
+    reversibility: rec.reversibility,
+    untrusted_source: rec.untrustedSource,
+    action_hash: rec.actionHash,
+    allow_approve_for_trace: rec.allowApproveForTrace,
+    payload_preview: rec.payloadPreview,
+    scope_grant: rec.scopeGrant ? { ...rec.scopeGrant } : null,
+    status: rec.status,
+    decision_note: rec.decisionNote,
+    expires_at: new Date(rec.expiresAt).toISOString(),
+    created_at: new Date(rec.createdAt).toISOString(),
+    decided_at: rec.decidedAt !== null ? new Date(rec.decidedAt).toISOString() : null,
+  };
+}
+
+function toSnapshotDto(rec: SnapshotRecord): SnapshotDto {
+  return {
+    snapshot_id: rec.snapshotId,
+    trace_id: rec.traceId,
+    span_id: rec.spanId,
+    workspace_id: rec.workspaceId,
+    agent_id: rec.agentId,
+    kind: rec.kind,
+    manifest_path: rec.manifestPath,
+    git_head: rec.gitHead,
+    file_count: rec.fileCount,
+    size_bytes: rec.sizeBytes,
+    pinned: rec.pinned,
+    restored_at: rec.restoredAt !== null ? new Date(rec.restoredAt).toISOString() : null,
+    created_at: new Date(rec.createdAt).toISOString(),
+  };
+}
+
 /**
  * `blackveild` — Loopback-only local governance daemon (`127.0.0.1`).
  */
@@ -116,6 +182,10 @@ export class BlackveilDaemon {
   readonly memoryRepo: MemoryRepository;
   readonly actionLogRepo: ActionLogRepository;
   readonly fileLockManager: FileLockManager;
+  readonly snapshotManager: SnapshotManager;
+  readonly approvalManager: ApprovalManager;
+  readonly authService: LoopbackAuthService;
+  readonly toastBridge: ApprovalToastBridge;
   readonly policyPipeline: PolicyPipeline;
   readonly syncer: ContextSyncer;
   readonly pruner: PruningScheduler;
@@ -149,6 +219,10 @@ export class BlackveilDaemon {
     memoryRepo: MemoryRepository;
     actionLogRepo: ActionLogRepository;
     fileLockManager: FileLockManager;
+    snapshotManager: SnapshotManager;
+    approvalManager: ApprovalManager;
+    authService: LoopbackAuthService;
+    toastBridge: ApprovalToastBridge;
     syncer: ContextSyncer;
     pruner: PruningScheduler;
     authToken: string;
@@ -176,6 +250,10 @@ export class BlackveilDaemon {
     this.memoryRepo = params.memoryRepo;
     this.actionLogRepo = params.actionLogRepo;
     this.fileLockManager = params.fileLockManager;
+    this.snapshotManager = params.snapshotManager;
+    this.approvalManager = params.approvalManager;
+    this.authService = params.authService;
+    this.toastBridge = params.toastBridge;
     this.syncer = params.syncer;
     this.pruner = params.pruner;
     this.authToken = params.authToken;
@@ -199,6 +277,61 @@ export class BlackveilDaemon {
       }),
       getEffectivePolicy: () => this.effectivePolicy,
       getWorkspace: (workspaceId) => this.workspaceRepo.getById(workspaceId),
+      hasTraceGrant: ({
+        context,
+        toolName,
+        canonicalPaths,
+        canonicalUrls,
+        shellCommand,
+        actionHash,
+      }) =>
+        this.approvalManager.hasApprovedTraceGrant({
+          traceId: context.trace_id,
+          toolName,
+          canonicalPaths,
+          canonicalUrls,
+          workspaceId: context.workspace_id,
+          shellCommand,
+          actionHash,
+        }),
+      tier3GateHook: async (req) =>
+        this.approvalManager.requestApprovalAndWait({
+          traceId: req.context.trace_id,
+          spanId: req.context.span_id,
+          agentId: req.context.agent_id,
+          workspaceId: req.context.workspace_id,
+          toolName: req.toolName,
+          args: req.args,
+          riskTrigger: req.riskTrigger,
+          reversibility: req.reversibility,
+          untrustedSource: req.untrustedSource,
+          reason: req.reason,
+          canonicalPaths: req.canonicalPaths,
+          canonicalUrls: req.canonicalUrls,
+          shellCommand: req.shellCommand,
+          actionHash: req.actionHash,
+        }),
+      snapshotHook: async (snapCtx) => {
+        if (snapCtx.context.workspace_id === null || snapCtx.canonicalPaths.length === 0) {
+          return null;
+        }
+        const ws = this.workspaceRepo.getById(snapCtx.context.workspace_id);
+        if (!ws) return null;
+        const canonicalWsRoot = canonicalizeTargetPath(ws.rootPath);
+        const inWsPaths = snapCtx.canonicalPaths
+          .filter((p) => isPathWithinRoot(p, canonicalWsRoot))
+          .map((p) => p.canonicalPath);
+        if (inWsPaths.length === 0) return null;
+        const snapshot = await this.snapshotManager.capture({
+          workspaceId: snapCtx.context.workspace_id,
+          traceId: snapCtx.context.trace_id,
+          spanId: snapCtx.context.span_id,
+          agentId: snapCtx.context.agent_id,
+          kind: "tier2_pre_mutation",
+          targetPaths: inWsPaths,
+        });
+        return snapshot.snapshotId;
+      },
     });
   }
 
@@ -272,12 +405,45 @@ export class BlackveilDaemon {
       const fileLockManager = new FileLockManager(db);
       logger.attachActionLogRepository(actionLogRepo);
 
+      const snapshotManager = new SnapshotManager(db, {
+        snapshotsDir: bootstrap.paths.snapshotsDir,
+        getBlackveilHome: () => bootstrap.paths.homeDir,
+        getEffectivePolicy: () => bootstrap.effectivePolicy,
+        workspaceRepo,
+        actionLogRepo,
+      });
+
+      let toastBridgeRef: ApprovalToastBridge | null = null;
+      const approvalManager = new ApprovalManager(db, {
+        defaultTtlMs: options.approvalTtlMs ?? bootstrap.effectivePolicy.approvalTtlMs,
+        actionLogRepo,
+        onApprovalCreated: (approval) => toastBridgeRef?.showApprovalToast(approval),
+        onApprovalResolved: (approval) => toastBridgeRef?.dismissApprovalToast(approval.approvalId),
+      });
+
       syncer = new ContextSyncer(db, workspaceRepo);
-      pruner = new PruningScheduler(db, memoryRepo);
+      pruner = new PruningScheduler(db, memoryRepo, {
+        onSnapshotPruned: (pruned) => {
+          void snapshotManager.cleanupPrunedArtifacts(pruned);
+        },
+      });
       pruner.start(true);
 
       const authToken = generateAuthToken();
       await writeAuthTokenFile(bootstrap.paths.authTokenPath, authToken, redactor);
+
+      const authService = new LoopbackAuthService({
+        instanceId,
+        authToken,
+        redactor,
+        ...(options.ticketTtlMs !== undefined ? { ticketTtlMs: options.ticketTtlMs } : {}),
+        ...(options.sessionRateLimitPerMin !== undefined
+          ? { sessionRateLimitPerMin: options.sessionRateLimitPerMin }
+          : {}),
+        ...(options.callbackRateLimitPerMin !== undefined
+          ? { callbackRateLimitPerMin: options.callbackRateLimitPerMin }
+          : {}),
+      });
 
       const requestedPort =
         options.port ?? parseEnvPort(process.env.BLACKVEIL_PORT) ?? bootstrap.config.port ?? 4242;
@@ -288,6 +454,18 @@ export class BlackveilDaemon {
         trustProxy: false,
       });
       app = fastifyApp;
+
+      let daemonRef: BlackveilDaemon | null = null;
+      const toastBridge = new ApprovalToastBridge({
+        approvalManager,
+        authService,
+        redactor,
+        logger,
+        getDriverClient: () => daemonRef?.driverClient ?? null,
+        getBoundPort: () => daemonRef?.boundPort ?? 0,
+        ...(options.openBrowserUrl !== undefined ? { openBrowserUrl: options.openBrowserUrl } : {}),
+      });
+      toastBridgeRef = toastBridge;
 
       const daemon = new BlackveilDaemon({
         instanceId,
@@ -305,6 +483,10 @@ export class BlackveilDaemon {
         memoryRepo,
         actionLogRepo,
         fileLockManager,
+        snapshotManager,
+        approvalManager,
+        authService,
+        toastBridge,
         syncer,
         pruner,
         authToken,
@@ -316,10 +498,11 @@ export class BlackveilDaemon {
         app: fastifyApp,
         options,
       });
+      daemonRef = daemon;
 
       registerPerimeterAndAuth(fastifyApp, {
         getBoundPort: () => daemon.boundPort,
-        authToken,
+        authService,
         devOrigin,
         redactor,
         logger,
@@ -463,6 +646,10 @@ export class BlackveilDaemon {
       void this.handleDriverKillTriggered(notif);
     });
 
+    client.on("toast_action", (notif) => {
+      void this.toastBridge.handleToastAction(notif);
+    });
+
     client.on("safe_mode", ({ reason, restartsInWindow }) => {
       if (this.daemonMode !== "panic_halt") {
         this.daemonMode = "safe_mode";
@@ -520,6 +707,8 @@ export class BlackveilDaemon {
     chord?: string;
   }): PanicReceipt {
     const now = Date.now();
+    const revokedApprovalsList = this.approvalManager.revokeAllPending("PANIC_HALT_ACTIVE", now);
+
     const dbCleanup = this.db.transaction(() => {
       this.db.raw
         .prepare(
@@ -531,11 +720,6 @@ export class BlackveilDaemon {
           "UPDATE spans SET status = 'halted_kill', ended_at = COALESCE(ended_at, ?) WHERE status IN ('running', 'waiting_approval')",
         )
         .run(now);
-      const approvalsRes = this.db.raw
-        .prepare(
-          "UPDATE approvals SET status = 'revoked_kill', decided_at = COALESCE(decided_at, ?) WHERE status = 'pending'",
-        )
-        .run(now);
       const locksRes = this.db.raw.prepare("DELETE FROM file_locks").run();
       const dirtyRow = this.db.raw
         .prepare<[], { cnt: number }>(
@@ -544,7 +728,7 @@ export class BlackveilDaemon {
         .get();
 
       return {
-        revokedApprovals: approvalsRes.changes,
+        revokedApprovals: revokedApprovalsList.length,
         releasedLocks: locksRes.changes,
         retainedDirtyWorktrees: dirtyRow?.cnt ?? 0,
       };
@@ -783,6 +967,7 @@ export class BlackveilDaemon {
 
     // 7. Graceful Shutdown (CLI Bearer)
     this.app.post("/api/v1/shutdown", async (request) => {
+      requireCliBearer(request);
       this.logger.info("daemon.lifecycle", "Graceful shutdown requested via /api/v1/shutdown", {
         request_id: request.bvContext.requestId,
       });
@@ -798,6 +983,346 @@ export class BlackveilDaemon {
         instance_id: this.instanceId,
       });
     });
+
+    // 8. Loopback Browser Auth & Bootstrap Tickets (Phase 2B)
+    this.app.post("/api/v1/auth/ticket", async (request) => {
+      requireCliBearer(request);
+      const bodyParse = AuthTicketMintBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid ticket mint payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const safeNext =
+        bodyParse.data.next !== undefined
+          ? this.authService.validateRedirectNext(bodyParse.data.next)
+          : "/";
+
+      const minted = this.authService.mintTicket();
+      const callbackUrl = `http://127.0.0.1:${this.boundPort}/auth/callback?ticket=${encodeURIComponent(
+        minted.ticket,
+      )}&next=${encodeURIComponent(safeNext)}`;
+
+      return buildSuccessEnvelope(request, {
+        ticket: minted.ticket,
+        expires_at: new Date(minted.expiresAt).toISOString(),
+        ttl_ms: minted.ttlMs,
+        callback_url: callbackUrl,
+      });
+    });
+
+    this.app.get("/auth/callback", async (request, reply) => {
+      this.authService.consumeRateLimit("auth_callback");
+      const queryParse = AuthCallbackQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid callback query: ${queryParse.error.message}`,
+        );
+      }
+
+      const safeNext = this.authService.validateRedirectNext(queryParse.data.next);
+      if (!this.authService.consumeTicket(queryParse.data.ticket)) {
+        this.logger.auditSecurity({
+          eventType: "AUTH_FAILED",
+          actor: "browser_client",
+          status: "denied",
+          level: "warn",
+          component: "auth.callback",
+          requestId: request.bvContext.requestId,
+          errorCode: "TICKET_INVALID",
+          summary: "Rejected invalid, expired, or replayed bootstrap ticket on /auth/callback",
+        });
+        throw new HttpApiError("TICKET_INVALID", "Bootstrap ticket is invalid or expired");
+      }
+
+      const session = this.authService.createSession();
+      this.logger.auditSecurity({
+        eventType: "SESSION_CREATED",
+        actor: "browser_client",
+        status: "created",
+        level: "info",
+        component: "auth.callback",
+        requestId: request.bvContext.requestId,
+        summary: "Browser session created via single-use bootstrap ticket",
+      });
+
+      reply.header("Set-Cookie", session.setCookieHeader);
+      reply.header("Referrer-Policy", "no-referrer");
+      reply.header("Cache-Control", "no-store");
+      reply.header("X-Blackveil-Csrf", session.csrfToken);
+      reply.header("Location", safeNext);
+      return reply.code(302).send("");
+    });
+
+    this.app.post("/api/v1/auth/session", async (request, reply) => {
+      this.authService.consumeRateLimit("auth_session");
+      const bodyParse = AuthSessionExchangeBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid session exchange payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      if (bodyParse.data.ticket !== undefined) {
+        if (!this.authService.consumeTicket(bodyParse.data.ticket)) {
+          this.logger.auditSecurity({
+            eventType: "AUTH_FAILED",
+            actor: "browser_client",
+            status: "denied",
+            level: "warn",
+            component: "auth.session",
+            requestId: request.bvContext.requestId,
+            errorCode: "TICKET_INVALID",
+            summary:
+              "Rejected invalid, expired, or replayed bootstrap ticket on /api/v1/auth/session",
+          });
+          throw new HttpApiError("TICKET_INVALID", "Bootstrap ticket is invalid or expired");
+        }
+      } else if (bodyParse.data.token !== undefined) {
+        if (!this.authService.verifyRawAuthToken(bodyParse.data.token)) {
+          this.logger.auditSecurity({
+            eventType: "AUTH_FAILED",
+            actor: "browser_client",
+            status: "denied",
+            level: "warn",
+            component: "auth.session",
+            requestId: request.bvContext.requestId,
+            errorCode: "UNAUTHORIZED",
+            summary: "Rejected invalid manual unlock token on /api/v1/auth/session",
+          });
+          throw new HttpApiError("UNAUTHORIZED", "Invalid daemon token");
+        }
+      }
+
+      const session = this.authService.createSession();
+      this.logger.auditSecurity({
+        eventType: "SESSION_CREATED",
+        actor: "browser_client",
+        status: "created",
+        level: "info",
+        component: "auth.session",
+        requestId: request.bvContext.requestId,
+        summary: "Browser session created via /api/v1/auth/session",
+      });
+
+      reply.header("Set-Cookie", session.setCookieHeader);
+      return buildSuccessEnvelope(request, {
+        authenticated: true as const,
+        auth_mode: "session" as const,
+        instance_id: this.instanceId,
+        csrf_token: session.csrfToken,
+        expires_at: new Date(session.expiresAtMs).toISOString(),
+      });
+    });
+
+    this.app.get("/api/v1/auth/session", async (request) => {
+      const session = request.bvContext.session;
+      return buildSuccessEnvelope(request, {
+        authenticated: true as const,
+        auth_mode:
+          request.bvContext.authMode === "session" ? ("session" as const) : ("bearer" as const),
+        instance_id: this.instanceId,
+        ...(session !== undefined
+          ? {
+              csrf_token: session.csrfToken,
+              expires_at: new Date(session.expiresAtMs).toISOString(),
+            }
+          : {}),
+      });
+    });
+
+    this.app.post("/api/v1/auth/logout", async (request, reply) => {
+      if (request.bvContext.session) {
+        const clearCookie = this.authService.revokeSession(request.bvContext.session.sessionId);
+        reply.header("Set-Cookie", clearCookie);
+      } else {
+        reply.header("Set-Cookie", "bv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+      }
+
+      this.logger.auditSecurity({
+        eventType: "SESSION_LOGOUT",
+        actor: request.bvContext.authMode === "session" ? "browser_client" : "cli_client",
+        status: "revoked",
+        level: "info",
+        component: "auth.logout",
+        requestId: request.bvContext.requestId,
+        summary: "Session logged out and revoked",
+      });
+
+      return buildSuccessEnvelope(request, { logged_out: true });
+    });
+
+    // 9. Tier-3 Approvals (Phase 2B)
+    this.app.get("/api/v1/approvals", async (request) => {
+      const queryParse = ApprovalsQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid approvals query: ${queryParse.error.message}`,
+        );
+      }
+
+      const result = this.approvalManager.list({
+        ...(queryParse.data.status !== undefined ? { status: queryParse.data.status } : {}),
+        ...(queryParse.data.trace_id !== undefined ? { traceId: queryParse.data.trace_id } : {}),
+        ...(queryParse.data.cursor !== undefined ? { cursor: queryParse.data.cursor } : {}),
+        limit: queryParse.data.limit,
+      });
+
+      const approvals = result.items.map(toApprovalDto);
+      return buildSuccessEnvelope(
+        request,
+        {
+          approvals,
+          count: approvals.length,
+        },
+        { hasMore: result.hasMore, nextCursor: result.nextCursor },
+      );
+    });
+
+    this.app.get("/api/v1/approvals/:id", async (request) => {
+      const { id } = request.params as { id: string };
+      const record = this.approvalManager.getById(id);
+      if (!record) {
+        throw new HttpApiError("NOT_FOUND", `Approval not found: ${id}`);
+      }
+      return buildSuccessEnvelope(request, toApprovalDto(record));
+    });
+
+    this.app.post("/api/v1/approvals/:id/decide", async (request) => {
+      const { id } = request.params as { id: string };
+      const bodyParse = ApprovalDecideBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid approval decision payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const decided = this.approvalManager.decide(id, {
+        decision: bodyParse.data.decision,
+        ...(bodyParse.data.note !== undefined ? { note: bodyParse.data.note } : {}),
+        actor: request.bvContext.authMode === "session" ? "web:control_center" : "cli:approve",
+      });
+
+      return buildSuccessEnvelope(request, toApprovalDto(decided));
+    });
+
+    // 10. Tier-2 Shadow Snapshots & Atomic Rollback (Phase 2B)
+    this.app.get("/api/v1/snapshots", async (request) => {
+      const queryParse = SnapshotsQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid snapshots query: ${queryParse.error.message}`,
+        );
+      }
+
+      const result = this.snapshotManager.list({
+        ...(queryParse.data.workspace_id !== undefined
+          ? { workspaceId: queryParse.data.workspace_id }
+          : {}),
+        ...(queryParse.data.trace_id !== undefined ? { traceId: queryParse.data.trace_id } : {}),
+        ...(queryParse.data.span_id !== undefined ? { spanId: queryParse.data.span_id } : {}),
+        ...(queryParse.data.pinned !== undefined ? { pinned: queryParse.data.pinned } : {}),
+        ...(queryParse.data.cursor !== undefined ? { cursor: queryParse.data.cursor } : {}),
+        limit: queryParse.data.limit,
+      });
+
+      const snapshots = result.items.map(toSnapshotDto);
+      return buildSuccessEnvelope(
+        request,
+        {
+          snapshots,
+          count: snapshots.length,
+          storage_used_bytes: result.storageUsedBytes,
+          storage_cap_bytes: result.storageCapBytes,
+        },
+        { hasMore: result.hasMore, nextCursor: result.nextCursor },
+      );
+    });
+
+    const handleRollback = async (request: {
+      params: unknown;
+      body: unknown;
+      bvContext: {
+        requestId: string;
+        startedAtMs: number;
+        authMode: "unauthenticated" | "bearer" | "session";
+      };
+    }) => {
+      const { id } = request.params as { id: string };
+      const bodyParse = SnapshotRollbackBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid snapshot rollback payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const result = await this.snapshotManager.rollback(id, {
+        createPreRestoreSnapshot: bodyParse.data.create_pre_restore_snapshot,
+        forceOnDrift: bodyParse.data.force_on_drift,
+        actor: request.bvContext.authMode === "session" ? "web:rollback" : "cli:rollback",
+      });
+
+      this.logger.auditSecurity({
+        eventType: "SNAPSHOT_RESTORED",
+        actor: request.bvContext.authMode === "session" ? "web:rollback" : "cli:rollback",
+        status: "completed",
+        level: "info",
+        component: "snapshots.rollback",
+        requestId: request.bvContext.requestId,
+        workspaceId: result.workspaceId,
+        summary: `Snapshot ${result.snapshotId} rolled back (restored=${result.restoredFiles}, unlinked=${result.unlinkedFiles})`,
+        meta: {
+          snapshot_id: result.snapshotId,
+          restored_files: result.restoredFiles,
+          unlinked_files: result.unlinkedFiles,
+          pre_restore_snapshot_id: result.preRestoreSnapshotId,
+        },
+      });
+
+      return buildSuccessEnvelope(request as Parameters<typeof buildSuccessEnvelope>[0], {
+        snapshot_id: result.snapshotId,
+        workspace_id: result.workspaceId,
+        restored_at: new Date(result.restoredAt).toISOString(),
+        restored_files: result.restoredFiles,
+        unlinked_files: result.unlinkedFiles,
+        pre_restore_snapshot_id: result.preRestoreSnapshotId,
+      });
+    };
+
+    this.app.post("/api/v1/snapshots/:id/rollback", handleRollback);
+    this.app.post("/api/v1/snapshots/:id/restore", handleRollback);
+
+    const handlePin = async (request: {
+      params: unknown;
+      body: unknown;
+      bvContext: { requestId: string; startedAtMs: number };
+    }) => {
+      const { id } = request.params as { id: string };
+      const bodyParse = SnapshotPinBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid snapshot pin payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const updated = this.snapshotManager.setPinned(id, bodyParse.data.pinned);
+      return buildSuccessEnvelope(
+        request as Parameters<typeof buildSuccessEnvelope>[0],
+        toSnapshotDto(updated),
+      );
+    };
+
+    this.app.post("/api/v1/snapshots/:id/pin", handlePin);
+    this.app.patch("/api/v1/snapshots/:id", handlePin);
   }
 
   /**
@@ -823,6 +1348,8 @@ export class BlackveilDaemon {
     if (this.stopped) return;
     this.stopped = true;
 
+    this.approvalManager.dispose();
+    this.authService.dispose();
     await this.app.close().catch(() => {});
     await this.syncer.dispose().catch(() => {});
     await this.pruner.stop().catch(() => {});

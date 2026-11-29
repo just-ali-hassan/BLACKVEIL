@@ -59,7 +59,7 @@ Every `/api/v1/*` response includes:
   - Emit zero `Access-Control-Allow-Origin` headers (`web/` is strictly same-origin).
 - **Two Accepted Auth Modes (All Secret Comparisons via `crypto.timingSafeEqual`):**
   1. **CLI / Local Services:** `Authorization: Bearer <~/.blackveil/auth.token>`. If an `Origin` header is present on a Bearer request, it must match `http://127.0.0.1:<port>`.
-  2. **Web Control Center (`web/`):** `HttpOnly; SameSite=Strict; Path=/` session cookie (minted by `/auth/callback?ticket=...` or `POST /api/v1/auth/session` and bound to live `instance_id`) + required `X-Blackveil-Client: web` header + strict `Origin: http://127.0.0.1:<port>` (and `Sec-Fetch-Site: same-origin` when sent by the browser).
+  2. **Web Control Center (`web/`):** `HttpOnly; SameSite=Strict; Path=/` session cookie (minted by `/auth/callback?ticket=...` or `POST /api/v1/auth/session` and bound to live `instance_id`) + required session-bound `X-Blackveil-Csrf` header on all state-changing mutations (`POST`, `PUT`, `PATCH`, `DELETE`) + strict `Origin: http://127.0.0.1:<port>` (when sent) and `Sec-Fetch-Site: same-origin` / `none` (when sent by the browser).
 - **Mutation Hardening:** All `POST` / `PUT` / `PATCH` / `DELETE` routes with payloads require `Content-Type: application/json` (blocking HTML form simple-request CSRF) and enforce a **`1 MB`** body limit (`413 PAYLOAD_TOO_LARGE`).
 - **Unauthenticated Allowlist:** Only `GET /healthz`, `GET /auth/callback`, `POST /api/v1/auth/session`, and static frontend shell assets bypass authentication.
 
@@ -91,7 +91,7 @@ Every `/api/v1/*` response includes:
 
 **Auth Tier Legend:**
 - **Unauth:** Loopback `Host`-checked only (strictly limited surface; zero sensitive data exposed).
-- **Web / CLI:** Accepts `HttpOnly; SameSite=Strict` session cookie (+ `X-Blackveil-Client: web` + `Origin`) **or** `Authorization: Bearer <auth.token>`.
+- **Web / CLI:** Accepts `HttpOnly; SameSite=Strict` session cookie (+ session-bound `X-Blackveil-Csrf` on mutations + `Origin`/`Sec-Fetch-Site` checks) **or** `Authorization: Bearer <auth.token>`.
 - **CLI Bearer:** Strictly requires `Authorization: Bearer <auth.token>` (browser cookies rejected with `403` to isolate daemon lifecycle and ticket minting).
 
 > **Panic-Latch Invariant:** When `PANIC_HALT_ACTIVE` is engaged, all agent `/mcp` tool calls fail with `423 PANIC_HALT_ACTIVE`, while human Control Center read, rollback, worktree discard, and panic/resume endpoints remain accessible.

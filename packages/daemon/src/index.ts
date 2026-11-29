@@ -32,6 +32,8 @@ export function getDaemonBootstrapInfo(): DaemonBootstrapInfo {
   };
 }
 
+export * from "./approvals/index.js";
+export * from "./approvals/index.js";
 export * from "./auth/index.js";
 export * from "./bootstrap.js";
 export * from "./config/schemas.js";
