@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MemoryRepository } from "@blackveil/core";
+import { DatabaseAdapter, MemoryRepository } from "@blackveil/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AclTamperedError,
@@ -286,6 +286,95 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
       }),
     ).rejects.toBeInstanceOf(DaemonAlreadyRunningError);
   }, 20_000);
+
+  it("allows init -> up -> status -> kill -> down when brain.db inherits owner-only ACEs from BLACKVEIL_HOME, enforces strict PROTECTED_DACL on auth.token, and fails closed with ACL_TAMPERED on permissive Users ACE on brain.db", async () => {
+    const home = await makeIsolatedHome();
+
+    // 1. init: bootstrap hardened PROTECTED_DACL BLACKVEIL_HOME, then create brain.db inheriting parent ACEs
+    const bootstrap = await bootstrapBlackveilHome({ blackveilHome: home, createDefaults: true });
+    const db = await DatabaseAdapter.open({
+      dbPath: bootstrap.paths.dbPath,
+      backupsDir: bootstrap.paths.backupsDir,
+      runMigrations: true,
+      runCrashRecovery: false,
+    });
+    db.close();
+
+    if (process.platform === "win32") {
+      // Confirm brain.db currently has inheritance enabled (AreAccessRulesProtected === false)
+      // and inherits only owner + SYSTEM FullControl ACEs from BLACKVEIL_HOME.
+      const dbAclRaw = execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$a = Get-Acl -LiteralPath '${bootstrap.paths.dbPath}'; @{ protected = [bool]$a.AreAccessRulesProtected; inherited = @($a.Access | Where-Object { $_.IsInherited }).Count } | ConvertTo-Json -Compress`,
+        ],
+        { encoding: "utf8" },
+      );
+      const dbAcl = JSON.parse(dbAclRaw.trim()) as { protected: boolean; inherited: number };
+      expect(dbAcl.protected).toBe(false);
+      expect(dbAcl.inherited).toBeGreaterThanOrEqual(2);
+    }
+
+    // 2. up: daemon startup must accept inherited owner-only ACEs on brain.db inside PROTECTED_DACL BLACKVEIL_HOME
+    const daemon = await BlackveilDaemon.start({
+      blackveilHome: home,
+      port: 0,
+      safeMode: true,
+    });
+    activeDaemons.push(daemon);
+
+    const baseUrl = `http://127.0.0.1:${daemon.port}`;
+    const headers = {
+      Authorization: `Bearer ${daemon.authToken}`,
+      "Content-Type": "application/json",
+    };
+
+    // 3. status
+    const statusRes = await fetch(`${baseUrl}/api/v1/status`, { headers });
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      ok: boolean;
+      data: { daemon_mode: string };
+    };
+    expect(statusJson.ok).toBe(true);
+    expect(statusJson.data.daemon_mode).toBe("safe_mode");
+
+    // 4. kill
+    const killRes = await fetch(`${baseUrl}/api/v1/panic/kill`, {
+      method: "POST",
+      headers,
+      body: "{}",
+    });
+    expect(killRes.status).toBe(200);
+    const killJson = (await killRes.json()) as { data: { daemon_mode: string } };
+    expect(killJson.data.daemon_mode).toBe("panic_halt");
+
+    // 5. down
+    await daemon.stop();
+
+    if (process.platform === "win32") {
+      // auth.token must still strictly require PROTECTED_DACL (inheritance disabled) when present
+      await fs.writeFile(bootstrap.paths.authTokenPath, "inherited-token-check", "utf8");
+      await expect(
+        BlackveilDaemon.start({ blackveilHome: home, port: 0, safeMode: true }),
+      ).rejects.toBeInstanceOf(AclTamperedError);
+      await fs.unlink(bootstrap.paths.authTokenPath);
+
+      // Reset brain.db back to inherited-only ACEs and inject permissive Users ACE -> must fail closed with ACL_TAMPERED
+      execFileSync("icacls", [bootstrap.paths.dbPath, "/reset"], { windowsHide: true });
+      await verifyOwnerOnlyAcls([{ path: bootstrap.paths.dbPath, requireProtectedDacl: false }]);
+
+      execFileSync("icacls", [bootstrap.paths.dbPath, "/grant", "*S-1-5-32-545:R"], {
+        windowsHide: true,
+      });
+      await expect(
+        BlackveilDaemon.start({ blackveilHome: home, port: 0, safeMode: true }),
+      ).rejects.toMatchObject({ code: "ACL_TAMPERED" });
+    }
+  }, 30_000);
 });
 
 describe("blackveild + compiled blackveil-driver.exe Checkpoint 1 E2E", () => {

@@ -137,14 +137,32 @@ async function inspectWindowsAcls(paths: readonly string[]): Promise<AclInspecti
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
+export interface VerifyAclTarget {
+  path: string;
+  /**
+   * When `true` (default), strictly requires `PROTECTED_DACL` (inheritance disabled and zero inherited ACEs).
+   * Set to `false` only for child files/subdirectories inside an already-verified `PROTECTED_DACL` parent.
+   */
+  requireProtectedDacl?: boolean;
+}
+
+export interface VerifyAclOptions {
+  /**
+   * Default `PROTECTED_DACL` requirement for string targets or targets omitting `requireProtectedDacl`.
+   * Defaults to `true`.
+   */
+  requireProtectedDacl?: boolean;
+}
+
 function validateInspection(
   inspection: AclInspectionResult,
   userSid: string,
+  requireProtectedDacl = true,
 ): { ok: boolean; reason?: string; unexpectedSids: string[] } {
   if (inspection.error) {
     return { ok: false, reason: inspection.error, unexpectedSids: [] };
   }
-  if (!inspection.protectedDacl) {
+  if (requireProtectedDacl && !inspection.protectedDacl) {
     return {
       ok: false,
       reason: "DACL inheritance is enabled (expected PROTECTED_DACL)",
@@ -158,7 +176,7 @@ function validateInspection(
   let hasSystemFullControl = false;
 
   for (const rule of inspection.rules) {
-    if (rule.inherited) {
+    if (requireProtectedDacl && rule.inherited) {
       return {
         ok: false,
         reason: `inherited ACE present for SID ${rule.sid}`,
@@ -172,7 +190,7 @@ function validateInspection(
     if (rule.type !== "Allow") {
       return {
         ok: false,
-        reason: `explicit ${rule.type} ACE present for SID ${rule.sid}`,
+        reason: `${rule.inherited ? "inherited" : "explicit"} ${rule.type} ACE present for SID ${rule.sid}`,
         unexpectedSids: [],
       };
     }
@@ -226,36 +244,53 @@ function validateInspection(
 }
 
 /**
- * Verifies owner-only `PROTECTED_DACL` across one or more paths.
+ * Verifies owner-only NTFS DACLs across one or more paths.
+ * Strictly requires `PROTECTED_DACL` by default; callers may set `requireProtectedDacl: false`
+ * on child paths inside an already-verified `PROTECTED_DACL` `BLACKVEIL_HOME`.
  * Fails closed with `AclTamperedError` (`ACL_TAMPERED`) if any symlink/junction,
- * permissive ACE, Deny ACE, or inheritance is detected.
+ * permissive/foreign SID ACE, Deny ACE, or disallowed inheritance is detected.
  */
-export async function verifyOwnerOnlyAcls(targetPaths: readonly string[]): Promise<void> {
-  const existing: string[] = [];
-  for (const p of targetPaths) {
-    await assertNotSymlinkOrJunction(p);
-    if (fsSync.existsSync(p)) {
-      existing.push(p);
+export async function verifyOwnerOnlyAcls(
+  targetPaths: readonly (string | VerifyAclTarget)[],
+  options: VerifyAclOptions = {},
+): Promise<void> {
+  const defaultProtected = options.requireProtectedDacl ?? true;
+  const deduped = new Map<string, boolean>();
+  for (const entry of targetPaths) {
+    const targetPath = typeof entry === "string" ? entry : entry.path;
+    const strict =
+      typeof entry === "string"
+        ? defaultProtected
+        : (entry.requireProtectedDacl ?? defaultProtected);
+    await assertNotSymlinkOrJunction(targetPath);
+    if (fsSync.existsSync(targetPath)) {
+      const prev = deduped.get(targetPath);
+      deduped.set(targetPath, prev === undefined ? strict : prev || strict);
     }
   }
+
+  const existing = [...deduped.entries()].map(([p, requireProtectedDacl]) => ({
+    path: p,
+    requireProtectedDacl,
+  }));
   if (existing.length === 0) return;
 
   if (process.platform !== "win32") {
     const currentUid = process.getuid?.();
-    for (const p of existing) {
-      const stat = await fs.lstat(p);
+    for (const target of existing) {
+      const stat = await fs.lstat(target.path);
       if (stat.isSymbolicLink()) {
-        throw new AclTamperedError(p, "symbolic link is forbidden");
+        throw new AclTamperedError(target.path, "symbolic link is forbidden");
       }
       if (currentUid !== undefined && stat.uid !== currentUid) {
         throw new AclTamperedError(
-          p,
+          target.path,
           `POSIX owner uid ${stat.uid} does not match current uid ${currentUid}`,
         );
       }
       if ((stat.mode & 0o077) !== 0) {
         throw new AclTamperedError(
-          p,
+          target.path,
           `POSIX mode ${(stat.mode & 0o777).toString(8)} is permissive`,
         );
       }
@@ -264,18 +299,32 @@ export async function verifyOwnerOnlyAcls(targetPaths: readonly string[]): Promi
   }
 
   const userSid = await resolveCurrentUserSid();
-  const inspections = await inspectWindowsAcls(existing);
+  const inspections = await inspectWindowsAcls(existing.map((target) => target.path));
+  if (inspections.length !== existing.length) {
+    throw new AclTamperedError(
+      existing[0]?.path ?? "",
+      `unexpected Get-Acl inspection result count (${inspections.length} != ${existing.length})`,
+    );
+  }
 
-  for (const inspection of inspections) {
-    const check = validateInspection(inspection, userSid);
+  for (let i = 0; i < existing.length; i++) {
+    const target = existing[i];
+    const inspection = inspections[i];
+    if (!target || !inspection) {
+      throw new AclTamperedError(target?.path ?? "", "missing Get-Acl inspection entry");
+    }
+    const check = validateInspection(inspection, userSid, target.requireProtectedDacl);
     if (!check.ok) {
       throw new AclTamperedError(inspection.path, check.reason ?? "invalid DACL");
     }
   }
 }
 
-export async function verifyOwnerOnlyAcl(targetPath: string): Promise<void> {
-  await verifyOwnerOnlyAcls([targetPath]);
+export async function verifyOwnerOnlyAcl(
+  targetPath: string,
+  options: VerifyAclOptions = {},
+): Promise<void> {
+  await verifyOwnerOnlyAcls([targetPath], options);
 }
 
 async function runIcaclsOrThrow(targetPath: string, args: readonly string[]): Promise<void> {
@@ -359,10 +408,11 @@ export async function ensureOwnerOnlyAcl(
   targetPath: string,
   isDirectory: boolean,
   repairAcl: boolean,
+  verifyOptions: VerifyAclOptions = {},
 ): Promise<void> {
   if (repairAcl) {
     await hardenOwnerOnlyAcl(targetPath, isDirectory);
     return;
   }
-  await verifyOwnerOnlyAcl(targetPath);
+  await verifyOwnerOnlyAcl(targetPath, verifyOptions);
 }

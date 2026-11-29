@@ -129,7 +129,7 @@ async function ensureYamlConfigFile<T>(
  * Bootstraps and hardens `BLACKVEIL_HOME` before creating child/temp files:
  * 1. Creates and hardens `BLACKVEIL_HOME` (`PROTECTED_DACL` via raw SIDs).
  * 2. Creates and hardens `logs/`, `tmp/`, `backups/`, `snapshots/`, `worktrees/`.
- * 3. Verifies ACLs on `BLACKVEIL_HOME`, `tmp/`, and `auth.token` (if present), auto-repairing when `repairAcl` is true or failing closed with `ACL_TAMPERED`.
+ * 3. Strictly verifies `PROTECTED_DACL` on `BLACKVEIL_HOME` and `auth.token` (if present), and verifies child subdirs and `brain.db` (permitting ACEs inherited from protected `BLACKVEIL_HOME` while rejecting Deny or permissive/foreign SID ACEs), auto-repairing when `repairAcl` is true or failing closed with `ACL_TAMPERED`.
  * 4. Unconditionally sweeps `tmp/`.
  * 5. Creates default `config.yaml`, `policy.yaml`, `agents.yaml` atomically if missing and Zod-validates them.
  */
@@ -177,15 +177,18 @@ export async function bootstrapBlackveilHome(
   }
 
   // Boot-time DACL verification across all protected BLACKVEIL_HOME targets when present.
+  // BLACKVEIL_HOME and auth.token strictly require PROTECTED_DACL (inheritance disabled);
+  // child subdirs and brain.db inside the verified PROTECTED_DACL BLACKVEIL_HOME may inherit
+  // owner-only ACEs from BLACKVEIL_HOME while forbidding Deny or permissive/foreign SIDs.
   await verifyOwnerOnlyAcls([
-    paths.homeDir,
-    paths.logsDir,
-    paths.tmpDir,
-    paths.backupsDir,
-    paths.snapshotsDir,
-    paths.worktreesDir,
-    paths.dbPath,
-    paths.authTokenPath,
+    { path: paths.homeDir, requireProtectedDacl: true },
+    { path: paths.authTokenPath, requireProtectedDacl: true },
+    { path: paths.logsDir, requireProtectedDacl: false },
+    { path: paths.tmpDir, requireProtectedDacl: false },
+    { path: paths.backupsDir, requireProtectedDacl: false },
+    { path: paths.snapshotsDir, requireProtectedDacl: false },
+    { path: paths.worktreesDir, requireProtectedDacl: false },
+    { path: paths.dbPath, requireProtectedDacl: false },
   ]);
 
   const sweptTmpEntries = await sweepTmpDir(paths.tmpDir);
