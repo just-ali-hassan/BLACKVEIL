@@ -1,0 +1,17 @@
+[package]
+name = "blackveil-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blackveil-driver"
+path = "src/main.rs"
+
+[dependencies]
+blackveil-driver-common = { path = "../common" }
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
