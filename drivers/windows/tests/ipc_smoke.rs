@@ -1,5 +1,9 @@
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -8,10 +12,17 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(25);
+
 struct DriverHarness {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: Receiver<Result<Value, String>>,
+    stdout_thread: Option<JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<String>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    pending_frames: VecDeque<Value>,
+    observed_frames: Vec<Value>,
 }
 
 impl DriverHarness {
@@ -26,11 +37,82 @@ impl DriverHarness {
 
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = BufReader::new(child.stdout.take().expect("stdout piped"));
+        let mut stderr = child.stderr.take().expect("stderr piped");
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let stderr_thread = thread::Builder::new()
+            .name("bv-smoke-stderr".to_owned())
+            .spawn(move || {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    if let Ok(mut guard) = stderr_buf_clone.lock() {
+                        guard.push_str(&text);
+                    }
+                }
+            })
+            .expect("spawn stderr reader");
+
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let stdout_thread = thread::Builder::new()
+            .name("bv-smoke-stdout".to_owned())
+            .spawn(move || {
+                let mut reader = stdout;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let parsed = serde_json::from_str::<Value>(trimmed)
+                                .map_err(|err| format!("invalid JSON frame {trimmed:?}: {err}"));
+                            if stdout_tx.send(parsed).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = stdout_tx.send(Err(format!("stdout read error: {err}")));
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn stdout reader");
+
         Self {
             child,
             stdin: Some(stdin),
-            stdout,
+            stdout_rx,
+            stdout_thread: Some(stdout_thread),
+            stderr_buf,
+            stderr_thread: Some(stderr_thread),
+            pending_frames: VecDeque::new(),
+            observed_frames: Vec::new(),
         }
+    }
+
+    fn stderr_snapshot(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "<stderr mutex poisoned>".to_owned())
+    }
+
+    fn diagnostic_context(&self, reason: &str) -> String {
+        format!(
+            "{reason}\n--- observed NDJSON frames ({}) ---\n{:?}\n--- driver stderr ---\n{}",
+            self.observed_frames.len(),
+            self.observed_frames,
+            self.stderr_snapshot()
+        )
     }
 
     fn send(&mut self, frame: &Value) {
@@ -41,17 +123,47 @@ impl DriverHarness {
         stdin.flush().unwrap();
     }
 
-    fn read_frame(&mut self) -> Value {
-        let mut line = String::new();
-        let bytes = self.stdout.read_line(&mut line).unwrap();
-        assert!(bytes > 0, "unexpected EOF reading stdout NDJSON frame");
-        serde_json::from_str(line.trim_end()).expect("stdout frame must be valid JSON")
+    fn next_frame(&mut self, timeout: Duration) -> Result<Value, String> {
+        if let Some(frame) = self.pending_frames.pop_front() {
+            return Ok(frame);
+        }
+        match self.stdout_rx.recv_timeout(timeout) {
+            Ok(Ok(frame)) => {
+                self.observed_frames.push(frame.clone());
+                Ok(frame)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "timed out after {timeout:?} waiting for stdout NDJSON frame"
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("unexpected EOF reading stdout NDJSON frame (driver exited)".to_owned())
+            }
+        }
     }
 
     fn read_until_response(&mut self, id: u64) -> (Value, Vec<Value>) {
         let mut notifications = Vec::new();
+        let deadline = Instant::now() + RPC_TIMEOUT;
         loop {
-            let frame = self.read_frame();
+            let now = Instant::now();
+            if now >= deadline {
+                panic!(
+                    "{}",
+                    self.diagnostic_context(&format!(
+                        "timed out waiting for JSON-RPC response id={id}"
+                    ))
+                );
+            }
+            let frame = match self.next_frame(deadline - now) {
+                Ok(frame) => frame,
+                Err(err) => panic!(
+                    "{}",
+                    self.diagnostic_context(&format!(
+                        "failed waiting for JSON-RPC response id={id}: {err}"
+                    ))
+                ),
+            };
             if frame.get("id").and_then(Value::as_u64) == Some(id) {
                 return (frame, notifications);
             }
@@ -59,9 +171,56 @@ impl DriverHarness {
         }
     }
 
+    fn wait_for_frames(
+        &mut self,
+        pre_frames: Vec<Value>,
+        timeout: Duration,
+        description: &str,
+        mut on_frame: impl FnMut(&Value) -> bool,
+    ) {
+        for frame in pre_frames {
+            if on_frame(&frame) {
+                return;
+            }
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                panic!(
+                    "{}",
+                    self.diagnostic_context(&format!(
+                        "timed out after {timeout:?} waiting for: {description}"
+                    ))
+                );
+            }
+            match self.next_frame(deadline - now) {
+                Ok(frame) => {
+                    if on_frame(&frame) {
+                        return;
+                    }
+                }
+                Err(err) => panic!(
+                    "{}",
+                    self.diagnostic_context(&format!(
+                        "failed while waiting for {description}: {err}"
+                    ))
+                ),
+            }
+        }
+    }
+
     fn close_stdin_and_wait(&mut self) -> std::process::ExitStatus {
         drop(self.stdin.take());
-        self.child.wait().expect("wait for driver exit")
+        let status = self.child.wait().expect("wait for driver exit");
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        status
     }
 }
 
@@ -70,6 +229,12 @@ impl Drop for DriverHarness {
         drop(self.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -91,7 +256,15 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 fn base_allowlist() -> Value {
-    json!(["PATH", "SystemRoot", "COMSPEC", "TEMP", "TMP"])
+    json!([
+        "PATH",
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP"
+    ])
 }
 
 #[test]
@@ -153,7 +326,8 @@ fn nested_child_tree_job_object_kill_leaves_zero_orphans() {
     let mut driver = DriverHarness::spawn();
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
 
-    // Parent PowerShell spawns a long-running grandchild PowerShell and prints GRANDCHILD:<pid>.
+    // Parent PowerShell spawns a long-running grandchild PowerShell via pure .NET (avoiding
+    // module auto-loading delays) and prints GRANDCHILD:<pid>.
     driver.send(&json!({
         "jsonrpc": "2.0",
         "id": 10,
@@ -162,9 +336,13 @@ fn nested_child_tree_job_object_kill_leaves_zero_orphans() {
             "span_id": "spn_nested_kill",
             "cmd": "powershell.exe",
             "args": [
+                "-NoLogo",
                 "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "Text",
                 "-Command",
-                "$c = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru; Write-Output ('GRANDCHILD:' + $c.Id); Start-Sleep -Seconds 60"
+                "$psi = [System.Diagnostics.ProcessStartInfo]::new('powershell.exe', '-NoLogo -NoProfile -NonInteractive -Command [System.Threading.Thread]::Sleep(60000)'); $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $c = [System.Diagnostics.Process]::Start($psi); [Console]::Out.WriteLine('GRANDCHILD:' + $c.Id); [Console]::Out.Flush(); [System.Threading.Thread]::Sleep(60000)"
             ],
             "cwd": cwd,
             "env_allowlist": base_allowlist(),
@@ -172,7 +350,7 @@ fn nested_child_tree_job_object_kill_leaves_zero_orphans() {
         }
     }));
 
-    let (spawn_resp, mut pre_frames) = driver.read_until_response(10);
+    let (spawn_resp, pre_frames) = driver.read_until_response(10);
     let job_id = spawn_resp["result"]["job_id"]
         .as_str()
         .expect("job_id")
@@ -180,24 +358,28 @@ fn nested_child_tree_job_object_kill_leaves_zero_orphans() {
     let parent_pid = spawn_resp["result"]["pid"].as_u64().expect("pid") as u32;
 
     let mut grandchild_pid: Option<u32> = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while grandchild_pid.is_none() && Instant::now() < deadline {
-        for frame in pre_frames.drain(..) {
+    let mut proc_output = String::new();
+    driver.wait_for_frames(
+        pre_frames,
+        RPC_TIMEOUT,
+        "GRANDCHILD:<pid> in driver.proc_output",
+        |frame| {
             if frame["method"] == "driver.proc_output"
                 && let Some(chunk) = frame["params"]["chunk"].as_str()
-                && let Some(idx) = chunk.find("GRANDCHILD:")
             {
-                let rest = &chunk[idx + "GRANDCHILD:".len()..];
-                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                if let Ok(parsed) = digits.parse::<u32>() {
-                    grandchild_pid = Some(parsed);
+                proc_output.push_str(chunk);
+                if let Some(idx) = proc_output.find("GRANDCHILD:") {
+                    let rest = &proc_output[idx + "GRANDCHILD:".len()..];
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    if let Ok(parsed) = digits.parse::<u32>() {
+                        grandchild_pid = Some(parsed);
+                        return true;
+                    }
                 }
             }
-        }
-        if grandchild_pid.is_none() {
-            pre_frames.push(driver.read_frame());
-        }
-    }
+            false
+        },
+    );
 
     let gc_pid = grandchild_pid.expect("grandchild PID should be reported");
     assert!(is_process_alive(parent_pid), "parent should be running");
@@ -247,32 +429,49 @@ fn stdin_eof_kills_running_children_and_exits_zero() {
         "params": {
             "span_id": "spn_eof_recovery",
             "cmd": "powershell.exe",
-            "args": ["-NoProfile", "-Command", "Write-Output 'READY'; Start-Sleep -Seconds 60"],
+            "args": [
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "Text",
+                "-Command",
+                "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); [System.Threading.Thread]::Sleep(60000)"
+            ],
             "cwd": cwd,
             "env_allowlist": base_allowlist(),
             "pty": false
         }
     }));
-    let (spawn_resp, mut pre_frames) = driver.read_until_response(20);
+    let (spawn_resp, pre_frames) = driver.read_until_response(20);
     let child_pid = spawn_resp["result"]["pid"].as_u64().unwrap() as u32;
 
+    let mut stdout_collected = String::new();
     let mut ready = false;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready && Instant::now() < deadline {
-        for frame in pre_frames.drain(..) {
+    driver.wait_for_frames(
+        pre_frames,
+        RPC_TIMEOUT,
+        "READY in driver.proc_output",
+        |frame| {
             if frame["method"] == "driver.proc_output"
-                && frame["params"]["chunk"]
-                    .as_str()
-                    .is_some_and(|c| c.contains("READY"))
+                && let Some(chunk) = frame["params"]["chunk"].as_str()
             {
-                ready = true;
+                stdout_collected.push_str(chunk);
+                if stdout_collected.contains("READY") {
+                    ready = true;
+                    return true;
+                }
             }
-        }
-        if !ready {
-            pre_frames.push(driver.read_frame());
-        }
-    }
-    assert!(ready, "child should emit READY");
+            false
+        },
+    );
+    assert!(
+        ready,
+        "{}",
+        driver.diagnostic_context(&format!(
+            "child should emit READY (collected={stdout_collected:?})"
+        ))
+    );
     assert!(is_process_alive(child_pid));
 
     // Drop stdin immediately -> simulates blackveild crash.
@@ -306,9 +505,13 @@ fn write_stdin_close_eof_streams_output_and_job_exited() {
             "span_id": "spn_stdin_roundtrip",
             "cmd": "powershell.exe",
             "args": [
+                "-NoLogo",
                 "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "Text",
                 "-Command",
-                "$txt = [Console]::In.ReadToEnd(); Write-Output \"ECHO:$txt\""
+                "$txt = [Console]::In.ReadToEnd(); [Console]::Out.WriteLine(\"ECHO:$txt\")"
             ],
             "cwd": cwd,
             "env_allowlist": base_allowlist(),
@@ -329,15 +532,16 @@ fn write_stdin_close_eof_streams_output_and_job_exited() {
             "close_stdin": true
         }
     }));
-    let (write_resp, mut pre_frames) = driver.read_until_response(31);
+    let (write_resp, pre_frames) = driver.read_until_response(31);
     assert_eq!(write_resp["result"]["bytes_written"], 15);
 
     let mut saw_output = String::new();
     let mut saw_exited = false;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while (!saw_exited || !saw_output.contains("ECHO:ipc-eof-payload")) && Instant::now() < deadline
-    {
-        for frame in pre_frames.drain(..) {
+    driver.wait_for_frames(
+        pre_frames,
+        RPC_TIMEOUT,
+        "ECHO:ipc-eof-payload and driver.job_exited",
+        |frame| {
             if frame["method"] == "driver.proc_output" {
                 if let Some(chunk) = frame["params"]["chunk"].as_str() {
                     saw_output.push_str(chunk);
@@ -348,14 +552,22 @@ fn write_stdin_close_eof_streams_output_and_job_exited() {
                 assert_eq!(frame["params"]["killed_by"], "normal");
                 saw_exited = true;
             }
-        }
-        if !saw_exited || !saw_output.contains("ECHO:ipc-eof-payload") {
-            pre_frames.push(driver.read_frame());
-        }
-    }
+            saw_exited && saw_output.contains("ECHO:ipc-eof-payload")
+        },
+    );
 
-    assert!(saw_output.contains("ECHO:ipc-eof-payload"));
-    assert!(saw_exited, "expected driver.job_exited notification");
+    assert!(
+        saw_output.contains("ECHO:ipc-eof-payload"),
+        "{}",
+        driver.diagnostic_context(&format!(
+            "expected ECHO:ipc-eof-payload in stdout, got {saw_output:?}"
+        ))
+    );
+    assert!(
+        saw_exited,
+        "{}",
+        driver.diagnostic_context("expected driver.job_exited notification")
+    );
 
     let status = driver.close_stdin_and_wait();
     assert!(status.success());
