@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { SecretRedactionFilter } from "@blackveil/core";
+import { PolicyGuardError, type SecretRedactionFilter } from "@blackveil/core";
 import {
   type ApiErrorEnvelope,
   type ApiSuccessEnvelope,
@@ -323,6 +323,15 @@ export function registerPerimeterAndAuth(
       return reply
         .code(403)
         .send(buildErrorEnvelope(requestId, "ACL_TAMPERED", err.message, options.redactor));
+    }
+
+    if (err instanceof PolicyGuardError) {
+      return reply.code(err.httpStatus).send(
+        buildErrorEnvelope(requestId, err.code, err.message, options.redactor, {
+          retryable: err.retryable,
+          ...(err.details !== undefined ? { details: err.details } : {}),
+        }),
+      );
     }
 
     const fastifyErr = err as { code?: string; statusCode?: number; message?: string };

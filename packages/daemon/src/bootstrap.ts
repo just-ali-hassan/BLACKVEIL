@@ -2,7 +2,7 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { atomicWriteFile } from "@blackveil/core";
+import { atomicWriteFile, type EffectivePolicy, validateAndCompilePolicy } from "@blackveil/core";
 import YAML from "yaml";
 import {
   type AgentsYaml,
@@ -50,6 +50,7 @@ export interface BootstrapResult {
   paths: BlackveilHomePaths;
   config: ConfigYaml;
   policy: PolicyYaml;
+  effectivePolicy: EffectivePolicy;
   agents: AgentsYaml;
   createdFiles: string[];
   sweptTmpEntries: number;
@@ -207,6 +208,7 @@ export async function bootstrapBlackveilHome(
     createDefaults,
     createdFiles,
   );
+  const effectivePolicy = validateAndCompilePolicy(policy);
   const agents = await ensureYamlConfigFile(
     paths.agentsPath,
     AgentsYamlSchema,
@@ -219,6 +221,7 @@ export async function bootstrapBlackveilHome(
     paths,
     config,
     policy,
+    effectivePolicy,
     agents,
     createdFiles,
     sweptTmpEntries,
