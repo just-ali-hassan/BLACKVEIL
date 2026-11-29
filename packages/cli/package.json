@@ -1,0 +1,22 @@
+{
+  "name": "@blackveil/cli",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "blackveil": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsdown"
+  },
+  "dependencies": {
+    "@blackveil/daemon": "workspace:*",
+    "@blackveil/shared": "workspace:*"
+  }
+}

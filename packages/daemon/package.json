@@ -1,0 +1,23 @@
+{
+  "name": "@blackveil/daemon",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "blackveild": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsdown"
+  },
+  "dependencies": {
+    "@blackveil/adapters": "workspace:*",
+    "@blackveil/core": "workspace:*",
+    "@blackveil/shared": "workspace:*"
+  }
+}
