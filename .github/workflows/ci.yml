@@ -31,6 +31,9 @@ jobs:
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
