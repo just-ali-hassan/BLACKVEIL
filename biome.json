@@ -10,7 +10,9 @@
       "**",
       "!**/*.md",
       "!**/dist",
+      "!**/web/dist",
       "!**/target",
+      "!**/drivers/target",
       "!**/node_modules",
       "!**/.blackveil-dev"
     ]

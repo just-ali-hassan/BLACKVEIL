@@ -5,6 +5,7 @@
     { "path": "./packages/core" },
     { "path": "./packages/adapters" },
     { "path": "./packages/daemon" },
-    { "path": "./packages/cli" }
+    { "path": "./packages/cli" },
+    { "path": "./web" }
   ]
 }
