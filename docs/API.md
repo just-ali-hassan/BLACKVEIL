@@ -151,11 +151,14 @@ Every `/api/v1/*` response includes:
 ### 2.6 Connected Agents (`agents.yaml`)
 | Method & Path | Auth | Contract & Key Notes |
 | :--- | :---: | :--- |
-| `GET /api/v1/agents` | Web / CLI | Lists Tier-1, Tier-2, and `custom/*` agents with status (`HEALTHY \| DEGRADED \| OFFLINE \| LOCAL-ONLY`), `role`, `network_scope`, `cost_tier`, transport, capabilities, detected version, and active span count. |
+| `GET /api/v1/agents` | Web / CLI | Lists Tier-1, Tier-2, and `custom/*` agents with status (`HEALTHY \| DEGRADED \| OFFLINE \| LOCAL-ONLY`), `role`, `network_scope`, `cost_tier`, transport, capabilities, detected version, secret status, and active span count. |
 | `PATCH /api/v1/agents/:id` | Web / CLI | Toggles `enabled: boolean` (atomically updates `agents.yaml`). |
+| `GET /api/v1/agents/:id/health` | Web / CLI | Runs live `adapter.healthCheck()` for one agent (returns latency & version check). |
 | `POST /api/v1/agents/:id/health` | Web / CLI | Runs live `adapter.healthCheck()` for one agent (returns latency & version check). |
 | `POST /api/v1/agents/health` | Web / CLI | Runs bounded-concurrency `healthCheck()` across all enabled agents. |
 | `GET /api/v1/agents/config` | Web / CLI | Returns redacted read-only `agents.yaml` structure + secret ref status (`cred://blackveil/...` → `configured \| missing`, never plaintext). |
+| `GET /api/v1/agents/:id/pins` | Web / CLI | Lists pinned SHA-256 MCP tool schema hashes (`mcp_pins`) for an external MCP agent. |
+| `POST /api/v1/agents/:id/pins/repin` | Web / CLI | Explicitly re-pins live MCP tool schemas (`{ tool_names?: string[] }`) after human review of `SCHEMA_DRIFT` and writes `MCP_SCHEMA_REPINNED` audit event. |
 
 ### 2.7 Snapshots, Worktrees, Policy & DB Maintenance
 | Method & Path | Auth | Contract & Key Notes |
