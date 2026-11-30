@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -89,6 +90,197 @@ afterEach(async () => {
   }
 });
 
+interface HttpCloseResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  bodyText: string;
+}
+
+async function httpRequestClose(options: {
+  port: number;
+  method: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string | Buffer;
+}): Promise<HttpCloseResponse> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let responseStarted = false;
+    let settledError: Error | null = null;
+    let resRef: http.IncomingMessage | null = null;
+    const chunks: Buffer[] = [];
+
+    const finishResolve = (res: http.IncomingMessage): void => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        status: res.statusCode ?? 0,
+        headers: res.headers,
+        bodyText: Buffer.concat(chunks).toString("utf8"),
+      });
+    };
+
+    const finishReject = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const bodyBuf =
+      options.body === undefined
+        ? undefined
+        : Buffer.isBuffer(options.body)
+          ? options.body
+          : Buffer.from(options.body, "utf8");
+
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        agent: false,
+        headers: {
+          Connection: "close",
+          ...options.headers,
+          ...(bodyBuf !== undefined ? { "Content-Length": String(bodyBuf.byteLength) } : {}),
+        },
+      },
+      (res) => {
+        responseStarted = true;
+        resRef = res;
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.once("end", () => finishResolve(res));
+        res.once("close", () => {
+          if (!settled) {
+            if (res.statusCode && chunks.length > 0) {
+              finishResolve(res);
+            } else {
+              finishReject(settledError ?? new Error("HTTP response closed before completion"));
+            }
+          }
+        });
+        res.once("error", (err) => {
+          const code = (err as NodeJS.ErrnoException).code;
+          if ((code === "ECONNRESET" || code === "EPIPE") && res.statusCode && chunks.length > 0) {
+            finishResolve(res);
+            return;
+          }
+          finishReject(err);
+        });
+      },
+    );
+
+    req.on("error", (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      settledError = err;
+      // Fastify closes the socket immediately on 413 bodyLimit overflow while oversized uploads are
+      // still flushing on Windows loopback, triggering ECONNRESET/EPIPE on `req` before/during `res`.
+      if (
+        (code === "ECONNRESET" || code === "EPIPE" || code === "ECONNABORTED") &&
+        (responseStarted || resRef !== null)
+      ) {
+        return;
+      }
+      finishReject(err);
+    });
+
+    if (bodyBuf === undefined || bodyBuf.byteLength <= 64 * 1024) {
+      if (bodyBuf !== undefined) {
+        req.write(bodyBuf);
+      }
+      req.end();
+      return;
+    }
+
+    // Wait briefly after flushing headers so Fastify can emit an early header-based rejection
+    // (such as 413 PAYLOAD_TOO_LARGE on Content-Length) before 1 MB of body triggers TCP RST,
+    // then stream slices yielding to the event loop between writes so `res` is read promptly.
+    req.flushHeaders();
+    const chunkSize = 16 * 1024;
+    let offset = 0;
+    let writeTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearWriteTimer = (): void => {
+      if (writeTimer !== null) {
+        clearTimeout(writeTimer);
+        writeTimer = null;
+      }
+    };
+
+    req.once("response", () => {
+      clearWriteTimer();
+    });
+    req.once("close", () => {
+      clearWriteTimer();
+    });
+
+    const writeNext = (): void => {
+      writeTimer = null;
+      if (settled || responseStarted || req.destroyed) {
+        return;
+      }
+      if (offset >= bodyBuf.byteLength) {
+        req.end();
+        return;
+      }
+      const slice = bodyBuf.subarray(offset, offset + chunkSize);
+      offset += slice.byteLength;
+      const canContinue = req.write(slice);
+      if (offset >= bodyBuf.byteLength) {
+        req.end();
+        return;
+      }
+      if (!canContinue) {
+        req.once("drain", () => {
+          writeTimer = setTimeout(writeNext, 0);
+        });
+        return;
+      }
+      writeTimer = setTimeout(writeNext, 0);
+    };
+
+    writeTimer = setTimeout(writeNext, 15);
+  });
+}
+
+async function rawLoopbackHttp(port: number, rawRequest: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const chunks: Buffer[] = [];
+    const sock = net.connect(port, "127.0.0.1", () => {
+      sock.write(rawRequest);
+    });
+    sock.on("data", (d) => chunks.push(d));
+    sock.on("end", () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      }
+    });
+    sock.on("close", () => {
+      if (!settled && chunks.length > 0) {
+        settled = true;
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      }
+    });
+    sock.on("error", (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if ((code === "ECONNRESET" || code === "EPIPE") && chunks.length > 0) {
+        if (!settled) {
+          settled = true;
+          resolve(Buffer.concat(chunks).toString("utf8"));
+        }
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
 describe("blackveild perimeter, auth, and security guarantees", () => {
   it("enforces loopback Host/Origin, Bearer timingSafeEqual, zero CORS, /healthz hygiene, and 1 MB limit", async () => {
     const home = await makeIsolatedHome();
@@ -99,85 +291,88 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
     });
     activeDaemons.push(daemon);
 
-    const baseUrl = `http://127.0.0.1:${daemon.port}`;
-
     // 1. Unauthenticated /healthz omits sensitive fields and emits zero CORS headers
-    const healthzRes = await fetch(`${baseUrl}/healthz`);
+    const healthzRes = await httpRequestClose({
+      port: daemon.port,
+      method: "GET",
+      path: "/healthz",
+    });
     expect(healthzRes.status).toBe(200);
-    expect(healthzRes.headers.get("access-control-allow-origin")).toBeNull();
-    expect(healthzRes.headers.get("cache-control")).toBe("no-store");
-    expect(healthzRes.headers.get("x-blackveil-api-version")).toBe("1");
-    expect(healthzRes.headers.get("x-request-id")).toMatch(/^req_/);
-    const healthzJson = (await healthzRes.json()) as Record<string, unknown>;
+    expect(healthzRes.headers["access-control-allow-origin"]).toBeUndefined();
+    expect(healthzRes.headers["cache-control"]).toBe("no-store");
+    expect(healthzRes.headers["x-blackveil-api-version"]).toBe("1");
+    expect(String(healthzRes.headers["x-request-id"] ?? "")).toMatch(/^req_/);
+    const healthzJson = JSON.parse(healthzRes.bodyText) as Record<string, unknown>;
     expect(healthzJson).toEqual({ ok: true, status: "up" });
     expect("pid" in healthzJson).toBe(false);
 
     // 2. Missing / bad Bearer token -> 401 UNAUTHORIZED
-    const noAuthRes = await fetch(`${baseUrl}/api/v1/health`);
+    const noAuthRes = await httpRequestClose({
+      port: daemon.port,
+      method: "GET",
+      path: "/api/v1/health",
+    });
     expect(noAuthRes.status).toBe(401);
-    expect(noAuthRes.headers.get("access-control-allow-origin")).toBeNull();
-    const noAuthJson = (await noAuthRes.json()) as { ok: boolean; error: { code: string } };
+    expect(noAuthRes.headers["access-control-allow-origin"]).toBeUndefined();
+    const noAuthJson = JSON.parse(noAuthRes.bodyText) as { ok: boolean; error: { code: string } };
     expect(noAuthJson.ok).toBe(false);
     expect(noAuthJson.error.code).toBe("UNAUTHORIZED");
 
-    const badAuthRes = await fetch(`${baseUrl}/api/v1/health`, {
+    const badAuthRes = await httpRequestClose({
+      port: daemon.port,
+      method: "GET",
+      path: "/api/v1/health",
       headers: { Authorization: "Bearer wrong-token-value" },
     });
     expect(badAuthRes.status).toBe(401);
 
     // Equal-length wrong token must also fail with 401
     const equalLenWrong = "x".repeat(daemon.authToken.length);
-    const equalLenRes = await fetch(`${baseUrl}/api/v1/health`, {
+    const equalLenRes = await httpRequestClose({
+      port: daemon.port,
+      method: "GET",
+      path: "/api/v1/health",
       headers: { Authorization: `Bearer ${equalLenWrong}` },
     });
     expect(equalLenRes.status).toBe(401);
 
     // Empty Origin: "" header must fail closed with 403 INVALID_ORIGIN (raw TCP ensures empty header is transmitted)
-    const emptyOriginRaw = await new Promise<string>((resolve, reject) => {
-      const sock = net.connect(daemon.port, "127.0.0.1", () => {
-        sock.write(
-          `GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${daemon.port}\r\nOrigin: \r\nAuthorization: Bearer ${daemon.authToken}\r\nConnection: close\r\n\r\n`,
-        );
-      });
-      const chunks: Buffer[] = [];
-      sock.on("data", (d) => chunks.push(d));
-      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      sock.on("error", reject);
-    });
+    const emptyOriginRaw = await rawLoopbackHttp(
+      daemon.port,
+      `GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${daemon.port}\r\nOrigin: \r\nAuthorization: Bearer ${daemon.authToken}\r\nConnection: close\r\n\r\n`,
+    );
     expect(emptyOriginRaw).toContain("403 Forbidden");
     expect(emptyOriginRaw).toContain('"INVALID_ORIGIN"');
 
     // 3. Invalid Host header -> 403 INVALID_ORIGIN (raw TCP request so Host can be forged)
-    const forgedHostRaw = await new Promise<string>((resolve, reject) => {
-      const sock = net.connect(daemon.port, "127.0.0.1", () => {
-        sock.write(
-          `GET /healthz HTTP/1.1\r\nHost: evil.attacker.local:${daemon.port}\r\nConnection: close\r\n\r\n`,
-        );
-      });
-      const chunks: Buffer[] = [];
-      sock.on("data", (d) => chunks.push(d));
-      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      sock.on("error", reject);
-    });
+    const forgedHostRaw = await rawLoopbackHttp(
+      daemon.port,
+      `GET /healthz HTTP/1.1\r\nHost: evil.attacker.local:${daemon.port}\r\nConnection: close\r\n\r\n`,
+    );
     expect(forgedHostRaw).toContain("403 Forbidden");
     expect(forgedHostRaw).toContain('"INVALID_ORIGIN"');
     expect(forgedHostRaw.toLowerCase()).not.toContain("access-control-allow-origin");
 
     // 4. Disallowed Origin header -> 403 INVALID_ORIGIN
-    const badOriginRes = await fetch(`${baseUrl}/api/v1/health`, {
+    const badOriginRes = await httpRequestClose({
+      port: daemon.port,
+      method: "GET",
+      path: "/api/v1/health",
       headers: {
         Authorization: `Bearer ${daemon.authToken}`,
         Origin: "https://evil.example",
       },
     });
     expect(badOriginRes.status).toBe(403);
-    const badOriginJson = (await badOriginRes.json()) as { error: { code: string } };
+    const badOriginJson = JSON.parse(badOriginRes.bodyText) as { error: { code: string } };
     expect(badOriginJson.error.code).toBe("INVALID_ORIGIN");
 
     // 5. > 1 MB payload -> 413 PAYLOAD_TOO_LARGE
     const oversized = JSON.stringify({ data: "a".repeat(1024 * 1024 + 256) });
-    const bigRes = await fetch(`${baseUrl}/api/v1/panic/kill`, {
+    const bigRes = await httpRequestClose({
+      port: daemon.port,
       method: "POST",
+      path: "/api/v1/panic/kill",
       headers: {
         Authorization: `Bearer ${daemon.authToken}`,
         "Content-Type": "application/json",
@@ -185,7 +380,8 @@ describe("blackveild perimeter, auth, and security guarantees", () => {
       body: oversized,
     });
     expect(bigRes.status).toBe(413);
-    const bigJson = (await bigRes.json()) as { error: { code: string } };
+    expect(bigRes.headers["access-control-allow-origin"]).toBeUndefined();
+    const bigJson = JSON.parse(bigRes.bodyText) as { error: { code: string } };
     expect(bigJson.error.code).toBe("PAYLOAD_TOO_LARGE");
   }, 20_000);
 
