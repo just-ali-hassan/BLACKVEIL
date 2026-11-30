@@ -4,19 +4,24 @@ import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import {
+  createAgentAdapter,
   type DriverCapabilitiesResult,
   type DriverClientStatus,
   type KillTriggeredNotification,
+  type McpClientAdapter,
   RustDriverRpcClient,
 } from "@blackveil/adapters";
 import {
   ActionLogRepository,
+  AgentRegistry,
   ApprovalManager,
   type ApprovalRecord,
+  BrainMetaMcpSchemaPinStore,
   ContextSyncer,
   canonicalizeTargetPath,
   DatabaseAdapter,
   type EffectivePolicy,
+  EnvAndStoreSecretResolver,
   FileLockManager,
   isPathWithinRoot,
   MemoryRepository,
@@ -25,9 +30,12 @@ import {
   SecretRedactionFilter,
   SnapshotManager,
   type SnapshotRecord,
+  toAgentHealthResultDto,
+  toMcpToolPinDto,
   WorkspaceRepository,
 } from "@blackveil/core";
 import {
+  AgentPatchBodySchema,
   ApprovalDecideBodySchema,
   type ApprovalDto,
   ApprovalsQuerySchema,
@@ -36,12 +44,14 @@ import {
   AuthTicketMintBodySchema,
   generateId,
   LocksQuerySchema,
+  McpRepinBodySchema,
   type SnapshotDto,
   SnapshotPinBodySchema,
   SnapshotRollbackBodySchema,
   SnapshotsQuerySchema,
 } from "@blackveil/shared";
 import Fastify, { type FastifyInstance } from "fastify";
+import YAML from "yaml";
 import { ApprovalToastBridge, type BrowserUrlOpener } from "./approvals/toast-bridge.js";
 import {
   buildSuccessEnvelope,
@@ -193,6 +203,9 @@ export class BlackveilDaemon {
   readonly authService: LoopbackAuthService;
   readonly toastBridge: ApprovalToastBridge;
   readonly policyPipeline: PolicyPipeline;
+  readonly mcpPinStore: BrainMetaMcpSchemaPinStore;
+  readonly secretResolver: EnvAndStoreSecretResolver;
+  readonly agentRegistry: AgentRegistry;
   readonly syncer: ContextSyncer;
   readonly pruner: PruningScheduler;
   readonly authToken: string;
@@ -272,6 +285,53 @@ export class BlackveilDaemon {
     this.localOnlyLocked = params.localOnlyLocked;
     this.app = params.app;
     this.options = params.options;
+    this.mcpPinStore = new BrainMetaMcpSchemaPinStore(params.db);
+    this.secretResolver = new EnvAndStoreSecretResolver({
+      getStore: () => {
+        const client = this.driverClient;
+        if (client?.currentStatus !== "ready") return null;
+        return {
+          get: (key: string) => client.secret.get({ key }),
+          listKeys: () => client.secret.listKeys(),
+        };
+      },
+      redactor: params.redactor,
+    });
+    this.agentRegistry = new AgentRegistry({
+      yaml: params.agents,
+      filePath: params.paths.agentsPath,
+      yamlCodec: {
+        parse: (raw: string) => YAML.parse(raw),
+        stringify: (val: unknown) => YAML.stringify(val, { indent: 2 }),
+      },
+      secretResolver: this.secretResolver,
+      redactor: params.redactor,
+      getLocalOnly: () => this.localOnly,
+      pinStore: this.mcpPinStore,
+      adapterFactory: (entry) =>
+        createAgentAdapter(entry, {
+          getDriverClient: () => this.driverClient,
+          secretResolver: this.secretResolver,
+          redactor: this.redactor,
+          pinStore: this.mcpPinStore,
+          tmpDir: this.paths.tmpDir,
+          getLocalOnly: () => this.localOnly,
+          getDaemonPort: () => this.boundPort,
+          signDelegationCallSig: (payload) => this.signDelegationHeaders(payload),
+          onSecurityAudit: (evt) => {
+            this.logger.auditSecurity({
+              eventType: evt.eventType,
+              actor: `agent:${entry.id}`,
+              status: evt.status ?? "blocked",
+              level: evt.level ?? "warn",
+              component: "agent.adapter",
+              ...(evt.errorCode !== undefined ? { errorCode: evt.errorCode } : {}),
+              summary: evt.summary,
+              ...(evt.meta !== undefined ? { meta: evt.meta } : {}),
+            });
+          },
+        }),
+    });
     this.policyPipeline = new PolicyPipeline({
       fileLockManager: params.fileLockManager,
       redactor: params.redactor,
@@ -368,7 +428,7 @@ export class BlackveilDaemon {
       getDriverClient: () => this.driverClient,
       getEffectivePolicy: () => this.effectivePolicy,
       getLocalOnly: () => this.localOnly,
-      getAgents: () => this.agents,
+      getAgents: () => this.agentRegistry.getRawYaml(),
     });
   }
 
@@ -1370,6 +1430,116 @@ export class BlackveilDaemon {
 
     this.app.post("/api/v1/snapshots/:id/pin", handlePin);
     this.app.patch("/api/v1/snapshots/:id", handlePin);
+
+    // 11. Connected Agents Registry, Health Checks & MCP Schema Pinning (Phase 3A)
+    this.app.get("/api/v1/agents", async (request) => {
+      const agents = await this.agentRegistry.getAgentSummaries();
+      return buildSuccessEnvelope(request, {
+        agents,
+        count: agents.length,
+        local_only: this.localOnly,
+      });
+    });
+
+    this.app.get("/api/v1/agents/config", async (request) => {
+      const redactedConfig = await this.agentRegistry.getRedactedConfig();
+      return buildSuccessEnvelope(request, redactedConfig);
+    });
+
+    this.app.post("/api/v1/agents/health", async (request) => {
+      const results = await this.agentRegistry.checkAllHealth();
+      return buildSuccessEnvelope(request, {
+        results: results.map(toAgentHealthResultDto),
+        count: results.length,
+      });
+    });
+
+    this.app.patch("/api/v1/agents/:id", async (request) => {
+      const { id } = request.params as { id: string };
+      const bodyParse = AgentPatchBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid agent patch payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      await this.agentRegistry.setEnabled(id, bodyParse.data.enabled);
+      const summaries = await this.agentRegistry.getAgentSummaries();
+      const updated = summaries.find((a) => a.agent_id === id);
+      if (!updated) {
+        throw new HttpApiError("NOT_FOUND", `Agent not found: ${id}`);
+      }
+
+      this.logger.info("agents.registry", `Updated enabled=${bodyParse.data.enabled} for '${id}'`, {
+        request_id: request.bvContext.requestId,
+        agent_id: id,
+      });
+
+      return buildSuccessEnvelope(request, updated);
+    });
+
+    const handleSingleAgentHealth = async (request: {
+      params: unknown;
+      bvContext: { requestId: string; startedAtMs: number };
+    }) => {
+      const { id } = request.params as { id: string };
+      const res = await this.agentRegistry.checkHealth(id);
+      return buildSuccessEnvelope(
+        request as Parameters<typeof buildSuccessEnvelope>[0],
+        toAgentHealthResultDto(res),
+      );
+    };
+
+    this.app.get("/api/v1/agents/:id/health", handleSingleAgentHealth);
+    this.app.post("/api/v1/agents/:id/health", handleSingleAgentHealth);
+
+    this.app.get("/api/v1/agents/:id/pins", async (request) => {
+      const { id } = request.params as { id: string };
+      const entry = this.agentRegistry.requireAgent(id);
+      if (entry.config.transport !== "mcp") {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Agent '${id}' is transport='${entry.config.transport}', not 'mcp'`,
+        );
+      }
+      const pins = this.mcpPinStore.getPins(id).map(toMcpToolPinDto);
+      return buildSuccessEnvelope(request, {
+        agent_id: id,
+        pins,
+        count: pins.length,
+      });
+    });
+
+    this.app.post("/api/v1/agents/:id/pins/repin", async (request) => {
+      const { id } = request.params as { id: string };
+      const entry = this.agentRegistry.requireAgent(id);
+      if (entry.config.transport !== "mcp") {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Agent '${id}' is transport='${entry.config.transport}', not 'mcp'`,
+        );
+      }
+      const bodyParse = McpRepinBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid re-pin payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const adapter = this.agentRegistry.createAdapter(id) as McpClientAdapter;
+      try {
+        const updated = await adapter.repinTools(bodyParse.data.tool_names);
+        return buildSuccessEnvelope(request, {
+          agent_id: id,
+          pins: updated.map(toMcpToolPinDto),
+          count: updated.length,
+        });
+      } finally {
+        await adapter.dispose().catch(() => {});
+      }
+    });
   }
 
   /**

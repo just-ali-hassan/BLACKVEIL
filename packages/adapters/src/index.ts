@@ -30,4 +30,5 @@ export function getAdapterRegistrySummary(): AdapterRegistrySummary {
   };
 }
 
+export * from "./agents/index.js";
 export * from "./rust-driver-rpc/index.js";

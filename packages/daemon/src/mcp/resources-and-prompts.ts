@@ -6,6 +6,7 @@ import type {
   SecretRedactionFilter,
   WorkspaceRepository,
 } from "@blackveil/core";
+import { mergeAgentsWithPresets } from "@blackveil/shared";
 import type { AgentsYaml } from "../config/schemas.js";
 import type { McpSession } from "./session-manager.js";
 
@@ -164,16 +165,21 @@ export async function readMcpResource(
   }
 
   if (uri === "blackveil://agents/registry") {
-    const agents = services.getAgents();
-    const list = Object.entries(agents.agents).map(([id, cfg]) => ({
-      agent_id: id,
-      tier: cfg.tier,
-      role: cfg.role,
-      enabled: cfg.enabled,
-      network_scope: cfg.network_scope,
-      cost_tier: cfg.cost_tier,
-      capabilities: cfg.capabilities,
-      transport: cfg.transport,
+    const merged = mergeAgentsWithPresets(services.getAgents());
+    const localOnly = services.getLocalOnly();
+    const list = Object.values(merged.agents).map((entry) => ({
+      agent_id: entry.id,
+      name: entry.name,
+      tier: entry.config.tier,
+      role: entry.config.role,
+      adapter: entry.adapter,
+      enabled: entry.config.enabled,
+      network_scope: entry.config.network_scope,
+      local_only_compatible: entry.local_only_compatible,
+      status: localOnly && !entry.local_only_compatible ? "LOCAL-ONLY" : "CONFIGURED",
+      cost_tier: entry.config.cost_tier,
+      capabilities: entry.config.capabilities,
+      transport: entry.config.transport,
     }));
     const safeJson = services.redactor.redactText(JSON.stringify({ agents: list }, null, 2)).text;
     return {

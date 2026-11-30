@@ -3,6 +3,7 @@ import { defineConfig } from "tsdown";
 export default defineConfig({
   entry: {
     index: "src/index.ts",
+    agents: "src/agents/index.ts",
     approvals: "src/approvals/index.ts",
     locks: "src/locks/index.ts",
     memory: "src/memory/index.ts",
