@@ -23,6 +23,8 @@ export function getCliInfo(): CliInfo {
 
 export * from "./autostart.js";
 export * from "./commands.js";
+export * from "./connect.js";
+export * from "./mcp-stdio.js";
 
 function isExecutedDirectly(): boolean {
   const argv1 = process.argv[1];

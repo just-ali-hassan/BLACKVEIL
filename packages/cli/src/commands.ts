@@ -11,11 +11,20 @@ import {
   bootstrapBlackveilHome,
   getBlackveilHomePaths,
   hardenOwnerOnlyAcl,
+  MCP_PROFILES,
+  type McpProfile,
   probeLiveDaemon,
   resolveBlackveilHome,
 } from "@blackveil/daemon";
 import { Command } from "commander";
 import { disableAutostart, enableAutostart, queryAutostartStatus } from "./autostart.js";
+import {
+  connectClient,
+  disconnectClient,
+  isSupportedClient,
+  SUPPORTED_MCP_CLIENTS,
+} from "./connect.js";
+import { runMcpStdioBridge } from "./mcp-stdio.js";
 
 export interface CliIo {
   stdin: Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => void };
@@ -484,6 +493,127 @@ export function createCliProgram(io: CliIo): Command {
     .action(async (name: string) => {
       const res = await runSecretDriverOp(io.env, (client) => client.secret.delete({ key: name }));
       io.stdout.write(res.deleted ? `Secret '${name}' deleted\n` : `Secret '${name}' not found\n`);
+    });
+
+  // 8. blackveil mcp-stdio [--port <port>] [--profile <profile>] [--client <client>] [--workspace <path>]
+  program
+    .command("mcp-stdio")
+    .description("Relay MCP JSON-RPC 2.0 over stdin/stdout to local blackveild /mcp")
+    .option("--port <port>", "Override daemon HTTP port")
+    .option("--profile <profile>", `Tool visibility profile (${MCP_PROFILES.join(" | ")})`)
+    .option("--client <client>", "Explicit caller client identity")
+    .option("--workspace <path>", "Workspace path hint for X-Blackveil-Cwd binding")
+    .action(
+      async (opts: { port?: string; profile?: string; client?: string; workspace?: string }) => {
+        let parsedPort: number | undefined;
+        if (opts.port !== undefined) {
+          parsedPort = Number.parseInt(opts.port, 10);
+          if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+            throw new Error(`Invalid --port '${opts.port}': expected integer 1..65535`);
+          }
+        }
+
+        let parsedProfile: McpProfile | undefined;
+        if (opts.profile !== undefined) {
+          const normalized = opts.profile.trim().toLowerCase();
+          if (!(MCP_PROFILES as readonly string[]).includes(normalized)) {
+            throw new Error(
+              `Invalid --profile '${opts.profile}': expected ${MCP_PROFILES.join(" | ")}`,
+            );
+          }
+          parsedProfile = normalized as McpProfile;
+        }
+
+        await runMcpStdioBridge({
+          ...(parsedPort !== undefined ? { port: parsedPort } : {}),
+          ...(parsedProfile !== undefined ? { profile: parsedProfile } : {}),
+          ...(opts.client !== undefined ? { client: opts.client } : {}),
+          ...(opts.workspace !== undefined ? { workspace: opts.workspace } : {}),
+          ...(io.env.BLACKVEIL_HOME !== undefined ? { blackveilHome: io.env.BLACKVEIL_HOME } : {}),
+          stdin: io.stdin,
+          stdout: io.stdout,
+          stderr: io.stderr,
+          env: io.env,
+        });
+      },
+    );
+
+  // 9. blackveil connect <client>
+  program
+    .command("connect")
+    .description(`Configure MCP client integration (${SUPPORTED_MCP_CLIENTS.join(" | ")})`)
+    .argument("<client>", `Target client (${SUPPORTED_MCP_CLIENTS.join(" | ")})`)
+    .option("--profile <profile>", `MCP tool profile (${MCP_PROFILES.join(" | ")})`)
+    .option("--workspace", "Write project-local MCP config (e.g. .cursor/mcp.json)", false)
+    .option("--config <path>", "Explicit client config file path")
+    .action(
+      async (client: string, opts: { profile?: string; workspace: boolean; config?: string }) => {
+        const normalized = client.trim().toLowerCase();
+        if (!isSupportedClient(normalized)) {
+          throw new Error(
+            `Unsupported MCP client '${client}'. Supported: ${SUPPORTED_MCP_CLIENTS.join(", ")}`,
+          );
+        }
+
+        let parsedProfile: McpProfile | undefined;
+        if (opts.profile !== undefined) {
+          const pNorm = opts.profile.trim().toLowerCase();
+          if (!(MCP_PROFILES as readonly string[]).includes(pNorm)) {
+            throw new Error(
+              `Invalid --profile '${opts.profile}': expected ${MCP_PROFILES.join(" | ")}`,
+            );
+          }
+          parsedProfile = pNorm as McpProfile;
+        }
+
+        const result = await connectClient(normalized, {
+          ...(io.env.BLACKVEIL_HOME !== undefined ? { blackveilHome: io.env.BLACKVEIL_HOME } : {}),
+          ...(parsedProfile !== undefined ? { profile: parsedProfile } : {}),
+          workspace: opts.workspace,
+          ...(opts.config !== undefined ? { configPath: opts.config } : {}),
+          env: io.env,
+        });
+
+        io.stdout.write(
+          `${result.action === "updated" ? "Updated" : "Connected"} blackveil MCP in ${result.configPath}` +
+            (result.backupPath ? ` (backup: ${result.backupPath})` : "") +
+            "\n",
+        );
+      },
+    );
+
+  // 10. blackveil disconnect <client>
+  program
+    .command("disconnect")
+    .description(
+      `Remove BLACKVEIL MCP entry from client config (${SUPPORTED_MCP_CLIENTS.join(" | ")})`,
+    )
+    .argument("<client>", `Target client (${SUPPORTED_MCP_CLIENTS.join(" | ")})`)
+    .option("--workspace", "Modify project-local MCP config (e.g. .cursor/mcp.json)", false)
+    .option("--config <path>", "Explicit client config file path")
+    .action(async (client: string, opts: { workspace: boolean; config?: string }) => {
+      const normalized = client.trim().toLowerCase();
+      if (!isSupportedClient(normalized)) {
+        throw new Error(
+          `Unsupported MCP client '${client}'. Supported: ${SUPPORTED_MCP_CLIENTS.join(", ")}`,
+        );
+      }
+
+      const result = await disconnectClient(normalized, {
+        workspace: opts.workspace,
+        ...(opts.config !== undefined ? { configPath: opts.config } : {}),
+        env: io.env,
+      });
+
+      if (result.action === "not_connected") {
+        io.stdout.write(`blackveil MCP was not configured in ${result.configPath}\n`);
+      } else {
+        io.stdout.write(
+          `Disconnected blackveil MCP from ${result.configPath}` +
+            (result.backupPath ? ` (backup: ${result.backupPath})` : "") +
+            "\n",
+        );
+      }
     });
 
   return program;

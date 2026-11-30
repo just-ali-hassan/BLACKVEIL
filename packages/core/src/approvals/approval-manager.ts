@@ -205,7 +205,21 @@ export class ApprovalManager {
   private readonly onApprovalResolved?: (approval: ApprovalRecord) => void | Promise<void>;
   private readonly now: () => number;
   private readonly waiters = new Map<string, PendingWaiter>();
+  private readonly unboundApprovals = new Map<string, ApprovalRecord>();
   private disposed = false;
+
+  private hasPersistedTraceAndSpan(traceId: string, spanId: string): boolean {
+    const traceOk =
+      this.db
+        .prepare<[string], { ok: number }>("SELECT 1 AS ok FROM traces WHERE trace_id = ? LIMIT 1")
+        .get(traceId) !== undefined;
+    if (!traceOk) return false;
+    const spanOk =
+      this.db
+        .prepare<[string], { ok: number }>("SELECT 1 AS ok FROM spans WHERE span_id = ? LIMIT 1")
+        .get(spanId) !== undefined;
+    return spanOk;
+  }
 
   constructor(db: DatabaseAdapter, options: ApprovalManagerOptions = {}) {
     this.db = db;
@@ -297,48 +311,6 @@ export class ApprovalManager {
         ? this.db.redactor.redactText(input.untrustedSource).text
         : null;
 
-    this.db.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO approvals (
-            approval_id, trace_id, span_id, agent_id, risk_trigger, reversibility,
-            untrusted_source, payload_preview_json, scope_grant_json, status,
-            decision_note, expires_at, created_at, decided_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, ?, NULL)`,
-        )
-        .run(
-          approvalId,
-          input.traceId,
-          input.spanId,
-          redactedAgent,
-          input.riskTrigger,
-          input.reversibility,
-          redactedUntrusted,
-          JSON.stringify(redactedPreview),
-          expiresAt,
-          createdAt,
-        );
-
-      this.actionLogRepo.append({
-        traceId: input.traceId,
-        spanId: input.spanId,
-        workspaceId: input.workspaceId,
-        eventType: "APPROVAL_CREATED",
-        actor: redactedAgent,
-        riskTier: 3,
-        status: "waiting_approval",
-        summary: `Tier-3 approval ${approvalId} created for ${input.toolName} (${input.riskTrigger})`,
-        meta: {
-          approval_id: approvalId,
-          tool_name: input.toolName,
-          risk_trigger: input.riskTrigger,
-          action_hash: actionHash,
-          expires_at: expiresAt,
-        },
-        createdAt,
-      });
-    });
-
     const record: ApprovalRecord = {
       approvalId,
       traceId: input.traceId,
@@ -357,6 +329,56 @@ export class ApprovalManager {
       createdAt,
       decidedAt: null,
     };
+
+    const persistInDb = this.hasPersistedTraceAndSpan(input.traceId, input.spanId);
+
+    this.db.transaction(() => {
+      if (persistInDb) {
+        this.db
+          .prepare(
+            `INSERT INTO approvals (
+              approval_id, trace_id, span_id, agent_id, risk_trigger, reversibility,
+              untrusted_source, payload_preview_json, scope_grant_json, status,
+              decision_note, expires_at, created_at, decided_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, ?, NULL)`,
+          )
+          .run(
+            approvalId,
+            input.traceId,
+            input.spanId,
+            redactedAgent,
+            input.riskTrigger,
+            input.reversibility,
+            redactedUntrusted,
+            JSON.stringify(redactedPreview),
+            expiresAt,
+            createdAt,
+          );
+      } else {
+        this.unboundApprovals.set(approvalId, record);
+      }
+
+      this.actionLogRepo.append({
+        traceId: persistInDb ? input.traceId : null,
+        spanId: persistInDb ? input.spanId : null,
+        workspaceId: input.workspaceId,
+        eventType: "APPROVAL_CREATED",
+        actor: redactedAgent,
+        riskTier: 3,
+        status: "waiting_approval",
+        summary: `Tier-3 approval ${approvalId} created for ${input.toolName} (${input.riskTrigger})`,
+        meta: {
+          approval_id: approvalId,
+          trace_id: input.traceId,
+          span_id: input.spanId,
+          tool_name: input.toolName,
+          risk_trigger: input.riskTrigger,
+          action_hash: actionHash,
+          expires_at: expiresAt,
+        },
+        createdAt,
+      });
+    });
 
     const decisionPromise = new Promise<Tier3GateDecision>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -396,23 +418,26 @@ export class ApprovalManager {
     this.expireStale(now);
 
     const updated = this.db.transaction(() => {
-      const row = this.db
-        .prepare<[string], ApprovalRow>("SELECT * FROM approvals WHERE approval_id = ? LIMIT 1")
-        .get(approvalId);
+      const unboundExisting = this.unboundApprovals.get(approvalId);
+      const row = unboundExisting
+        ? undefined
+        : this.db
+            .prepare<[string], ApprovalRow>("SELECT * FROM approvals WHERE approval_id = ? LIMIT 1")
+            .get(approvalId);
 
-      if (!row) {
+      if (!unboundExisting && !row) {
         throw new PolicyGuardError("NOT_FOUND", `Approval not found: ${approvalId}`, { stage: 6 });
       }
 
-      if (row.status !== "pending") {
+      const existingRecord = unboundExisting ?? mapApprovalRow(row as ApprovalRow);
+
+      if (existingRecord.status !== "pending") {
         throw new PolicyGuardError(
           "ALREADY_DECIDED",
-          `Approval '${approvalId}' already resolved with status '${row.status}'`,
-          { stage: 6, details: { status: row.status } },
+          `Approval '${approvalId}' already resolved with status '${existingRecord.status}'`,
+          { stage: 6, details: { status: existingRecord.status } },
         );
       }
-
-      const existingRecord = mapApprovalRow(row);
 
       if (input.decision === "approve_for_trace") {
         assertApproveForTraceAllowed({
@@ -482,6 +507,50 @@ export class ApprovalManager {
       const redactedNote =
         input.note !== undefined ? this.db.redactor.redactText(input.note).text : null;
 
+      const auditEventType =
+        nextStatus === "approved_once"
+          ? "APPROVED_ONCE"
+          : nextStatus === "approved_for_trace"
+            ? "APPROVED_FOR_TRACE"
+            : "DENIED";
+
+      const workspaceId =
+        typeof existingRecord.payloadPreview.workspace_id === "string"
+          ? existingRecord.payloadPreview.workspace_id
+          : null;
+
+      if (unboundExisting) {
+        const nextRecord: ApprovalRecord = {
+          ...existingRecord,
+          scopeGrant,
+          status: nextStatus,
+          decisionNote: redactedNote,
+          decidedAt: now,
+        };
+        this.unboundApprovals.set(approvalId, nextRecord);
+
+        this.actionLogRepo.append({
+          traceId: null,
+          spanId: null,
+          workspaceId,
+          eventType: auditEventType,
+          actor: input.actor ?? "user:control_center",
+          riskTier: 3,
+          status: nextStatus,
+          summary: `Approval ${approvalId} -> ${nextStatus}`,
+          meta: {
+            approval_id: approvalId,
+            trace_id: existingRecord.traceId,
+            span_id: existingRecord.spanId,
+            action_hash: existingRecord.actionHash,
+            decision_note: redactedNote,
+          },
+          createdAt: now,
+        });
+
+        return nextRecord;
+      }
+
       const res = this.db
         .prepare(
           `UPDATE approvals
@@ -503,18 +572,6 @@ export class ApprovalManager {
           { stage: 6 },
         );
       }
-
-      const auditEventType =
-        nextStatus === "approved_once"
-          ? "APPROVED_ONCE"
-          : nextStatus === "approved_for_trace"
-            ? "APPROVED_FOR_TRACE"
-            : "DENIED";
-
-      const workspaceId =
-        typeof existingRecord.payloadPreview.workspace_id === "string"
-          ? existingRecord.payloadPreview.workspace_id
-          : null;
 
       this.actionLogRepo.append({
         traceId: existingRecord.traceId,
@@ -573,12 +630,38 @@ export class ApprovalManager {
     if (this.db.isClosed) return [];
 
     const expiredRecords = this.db.transaction(() => {
+      const records: ApprovalRecord[] = [];
+      for (const [id, rec] of this.unboundApprovals.entries()) {
+        if (rec.status === "pending" && rec.expiresAt <= now) {
+          const expiredRec: ApprovalRecord = { ...rec, status: "expired", decidedAt: now };
+          this.unboundApprovals.set(id, expiredRec);
+          records.push(expiredRec);
+          this.actionLogRepo.append({
+            traceId: null,
+            spanId: null,
+            workspaceId: null,
+            eventType: "EXPIRED",
+            actor: "system:approval_ttl",
+            riskTier: 3,
+            status: "expired",
+            summary: `Approval ${rec.approvalId} expired after TTL`,
+            meta: {
+              approval_id: rec.approvalId,
+              trace_id: rec.traceId,
+              span_id: rec.spanId,
+              action_hash: rec.actionHash,
+            },
+            createdAt: now,
+          });
+        }
+      }
+
       const rows = this.db
         .prepare<[number], ApprovalRow>(
           "SELECT * FROM approvals WHERE status = 'pending' AND expires_at <= ?",
         )
         .all(now);
-      if (rows.length === 0) return [] as ApprovalRecord[];
+      if (rows.length === 0) return records;
 
       this.db
         .prepare(
@@ -586,7 +669,6 @@ export class ApprovalManager {
         )
         .run(now, now);
 
-      const records: ApprovalRecord[] = [];
       for (const row of rows) {
         const rec: ApprovalRecord = {
           ...mapApprovalRow(row),
@@ -636,6 +718,31 @@ export class ApprovalManager {
     if (this.db.isClosed) return;
 
     const expiredRecord = this.db.transaction(() => {
+      const unbound = this.unboundApprovals.get(approvalId);
+      if (unbound) {
+        if (unbound.status !== "pending") return null;
+        const rec: ApprovalRecord = { ...unbound, status: "expired", decidedAt: now };
+        this.unboundApprovals.set(approvalId, rec);
+        this.actionLogRepo.append({
+          traceId: null,
+          spanId: null,
+          workspaceId: null,
+          eventType: "EXPIRED",
+          actor: "system:approval_ttl",
+          riskTier: 3,
+          status: "expired",
+          summary: `Approval ${approvalId} expired after TTL`,
+          meta: {
+            approval_id: approvalId,
+            trace_id: rec.traceId,
+            span_id: rec.spanId,
+            action_hash: rec.actionHash,
+          },
+          createdAt: now,
+        });
+        return rec;
+      }
+
       const row = this.db
         .prepare<[string], ApprovalRow>(
           "SELECT * FROM approvals WHERE approval_id = ? AND status = 'pending' LIMIT 1",
@@ -692,7 +799,16 @@ export class ApprovalManager {
    * every in-flight awaiting promise with `PolicyGuardError("PANIC_HALT_ACTIVE")`.
    */
   revokeAllPending(reason = "PANIC_HALT_ACTIVE", now = this.now()): ApprovalRecord[] {
-    const revokedRecords = this.db.isClosed
+    const unboundRevoked: ApprovalRecord[] = [];
+    for (const [id, rec] of this.unboundApprovals.entries()) {
+      if (rec.status === "pending") {
+        const updated: ApprovalRecord = { ...rec, status: "revoked_kill", decidedAt: now };
+        this.unboundApprovals.set(id, updated);
+        unboundRevoked.push(updated);
+      }
+    }
+
+    const dbRevoked = this.db.isClosed
       ? ([] as ApprovalRecord[])
       : this.db.transaction(() => {
           const rows = this.db
@@ -712,6 +828,7 @@ export class ApprovalManager {
             decidedAt: row.decided_at ?? now,
           }));
         });
+    const revokedRecords = [...unboundRevoked, ...dbRevoked];
 
     for (const waiter of this.waiters.values()) {
       clearTimeout(waiter.timer);
@@ -833,6 +950,8 @@ export class ApprovalManager {
 
   getById(approvalId: string): ApprovalRecord | null {
     this.expireStale();
+    const unbound = this.unboundApprovals.get(approvalId);
+    if (unbound) return unbound;
     const row = this.db
       .prepare<[string], ApprovalRow>("SELECT * FROM approvals WHERE approval_id = ? LIMIT 1")
       .get(approvalId);
@@ -894,9 +1013,36 @@ export class ApprovalManager {
     params.push(limit + 1);
 
     const rows = this.db.prepare<unknown[], ApprovalRow>(sql).all(...params);
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const items = pageRows.map(mapApprovalRow);
+    const dbItems = rows.map(mapApprovalRow);
+
+    const matchingUnbound: ApprovalRecord[] = [];
+    for (const rec of this.unboundApprovals.values()) {
+      if (options.traceId !== undefined && rec.traceId !== options.traceId) continue;
+      if (options.status !== undefined) {
+        if (options.status === "approved") {
+          if (rec.status !== "approved_once" && rec.status !== "approved_for_trace") continue;
+        } else if (options.status === "revoked") {
+          if (rec.status !== "revoked_kill") continue;
+        } else if (rec.status !== options.status) {
+          continue;
+        }
+      }
+      matchingUnbound.push(rec);
+    }
+
+    const merged = [...dbItems, ...matchingUnbound].sort((a, b) => {
+      if (pendingOrder) {
+        return a.expiresAt !== b.expiresAt
+          ? a.expiresAt - b.expiresAt
+          : a.approvalId.localeCompare(b.approvalId);
+      }
+      return b.createdAt !== a.createdAt
+        ? b.createdAt - a.createdAt
+        : b.approvalId.localeCompare(a.approvalId);
+    });
+
+    const hasMore = merged.length > limit;
+    const items = hasMore ? merged.slice(0, limit) : merged;
     const last = items[items.length - 1];
     const nextCursor =
       hasMore && last !== undefined

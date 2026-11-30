@@ -33,13 +33,13 @@ export function getDaemonBootstrapInfo(): DaemonBootstrapInfo {
 }
 
 export * from "./approvals/index.js";
-export * from "./approvals/index.js";
 export * from "./auth/index.js";
 export * from "./bootstrap.js";
 export * from "./config/schemas.js";
 export * from "./daemon.js";
 export * from "./lock.js";
 export * from "./logging/index.js";
+export * from "./mcp/index.js";
 export * from "./security/acl.js";
 
 /**

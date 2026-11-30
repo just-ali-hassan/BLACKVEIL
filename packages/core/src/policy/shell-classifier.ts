@@ -637,6 +637,25 @@ export function classifyShellCommand(
     );
   }
 
+  // 2a. Reject path-qualified, relative, or script-shim executables at Tier 1/2 (anti-spoofing)
+  if (
+    ast.executable.includes("/") ||
+    ast.executable.includes("\\") ||
+    ast.executable.includes(":") ||
+    ast.executable.startsWith(".")
+  ) {
+    return escalateTier3(
+      ["PATH_QUALIFIED_EXECUTABLE"],
+      `Path-qualified or relative executable '${ast.executable}' requires Tier 3 approval (anti-spoofing)`,
+    );
+  }
+  if (/\.(cmd|bat|ps1|vbs|wsf|js)$/i.test(ast.executable)) {
+    return escalateTier3(
+      ["BATCH_OR_SCRIPT_SHIM"],
+      `Batch or script shim '${ast.executable}' requires Tier 3 approval (zero intermediate shell at Tier 1/2)`,
+    );
+  }
+
   for (const arg of ast.args) {
     const lower = arg.toLowerCase();
     if (

@@ -166,4 +166,24 @@ describe("Deterministic Shell AST/Token Classifier", () => {
     const gitOutputEnv = classifyShellCommand("git diff --output=.env", "balanced");
     expect(gitOutputEnv.pathCandidates).toContain(".env");
   });
+
+  it("escalates path-qualified/relative spoofed executables and batch shims to Tier 3", () => {
+    const spoofedOrShimCommands = [
+      "./git.exe status",
+      "./git status",
+      ".\\rg.exe foo src",
+      "scripts/vitest.cmd run",
+      "C:\\tools\\git.exe status",
+      "git.cmd status",
+      "rg.bat foo",
+      "pnpm.ps1 test",
+    ];
+
+    for (const cmd of spoofedOrShimCommands) {
+      const res = classifyShellCommand(cmd, "dev_fast");
+      expect(res.riskTier, `expected Tier 3 for spoof/shim: ${cmd}`).toBe(3);
+      expect(res.executionMode).toBe("shell_tier3");
+      expect(res.directArgv).toBeNull();
+    }
+  });
 });

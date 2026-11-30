@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -62,6 +63,11 @@ import {
   writeDaemonDiscoveryFile,
 } from "./lock.js";
 import { DaemonLogger, type LogLevel, resolveLogLevel } from "./logging/logger.js";
+import {
+  BlackveilMcpServer,
+  type DelegationSigPayload,
+  signDelegationCallSig,
+} from "./mcp/server.js";
 import { hardenOwnerOnlyAcl } from "./security/acl.js";
 
 const BODY_LIMIT_BYTES = 1024 * 1024; // 1 MB
@@ -192,6 +198,8 @@ export class BlackveilDaemon {
   readonly authToken: string;
   readonly localOnlyLocked: boolean;
   readonly app: FastifyInstance;
+  private readonly mcpServer: BlackveilMcpServer;
+  private readonly callSigKey = randomBytes(32);
 
   private readonly lockHandle: DaemonLockHandle;
   private readonly options: StartDaemonOptions;
@@ -332,7 +340,43 @@ export class BlackveilDaemon {
         });
         return snapshot.snapshotId;
       },
+      onAuditError: (err, ctx) => {
+        this.logger.warn("audit.log", `action_logs ${ctx.stage} write failed`, {
+          tool_name: ctx.toolName,
+          trace_id: ctx.traceId,
+          span_id: ctx.spanId,
+          error_message: err instanceof Error ? err.message : String(err),
+        });
+      },
     });
+
+    this.mcpServer = new BlackveilMcpServer({
+      instanceId: params.instanceId,
+      version: params.version,
+      db: params.db,
+      workspaceRepo: params.workspaceRepo,
+      memoryRepo: params.memoryRepo,
+      actionLogRepo: params.actionLogRepo,
+      fileLockManager: params.fileLockManager,
+      snapshotManager: params.snapshotManager,
+      approvalManager: params.approvalManager,
+      policyPipeline: this.policyPipeline,
+      syncer: params.syncer,
+      redactor: params.redactor,
+      logger: params.logger,
+      callSigKey: this.callSigKey,
+      getDriverClient: () => this.driverClient,
+      getEffectivePolicy: () => this.effectivePolicy,
+      getLocalOnly: () => this.localOnly,
+      getAgents: () => this.agents,
+    });
+  }
+
+  /**
+   * Issues an ephemeral HMAC-SHA256 `BLACKVEIL_CALL_SIG` for daemon-authorized child delegations.
+   */
+  signDelegationHeaders(payload: DelegationSigPayload): string {
+    return signDelegationCallSig(this.callSigKey, payload);
   }
 
   get port(): number {
@@ -791,6 +835,9 @@ export class BlackveilDaemon {
   }
 
   private registerRoutes(): void {
+    // MCP Streamable HTTP transport routes (POST/GET/DELETE /mcp)
+    this.mcpServer.registerRoutes(this.app);
+
     // 1. Unauthenticated minimal liveness check (zero PID, workspace, or secret data)
     this.app.get("/healthz", async () => {
       return { ok: true, status: "up" };
@@ -1349,6 +1396,7 @@ export class BlackveilDaemon {
     this.stopped = true;
 
     this.approvalManager.dispose();
+    this.mcpServer.dispose();
     this.authService.dispose();
     await this.app.close().catch(() => {});
     await this.syncer.dispose().catch(() => {});

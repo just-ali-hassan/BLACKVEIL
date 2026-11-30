@@ -164,6 +164,29 @@ describe("Canonicalization, Hard Blacklists, Monotonic Policy & Taint Propagatio
     expect(nonExistentInsideLink.posixLower).toContain(
       canonicalizeTargetPath(secretOutside).posixLower,
     );
+
+    // Dangling junction/symlink pointing to non-existent blacklisted target resolves via readlinkSync
+    const danglingDirLink = path.join(workspace, "dangling-dir");
+    const missingSecretDir = path.join(secretOutside, "missing-subdir");
+    await fs.symlink(
+      missingSecretDir,
+      danglingDirLink,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const danglingEnvPath = path.join(danglingDirLink, ".env");
+    const danglingResolved = canonicalizeTargetPath(danglingEnvPath, {
+      workspaceRoot: workspace,
+    });
+    expect(danglingResolved.hadSymlinkOrJunction).toBe(true);
+    expect(danglingResolved.posixLower).toBe(
+      canonicalizeTargetPath(path.join(missingSecretDir, ".env")).posixLower,
+    );
+    const danglingBlacklist = checkPathBlacklist(
+      danglingResolved,
+      validateAndCompilePolicy({ version: 1 }),
+      { operation: "read" },
+    );
+    expect(danglingBlacklist.blocked).toBe(true);
   });
 
   it("enforces all default hard blacklists across paths, BLACKVEIL_HOME worktree scoping, windows, and domains", async () => {
@@ -793,5 +816,90 @@ describe("10-Stage PolicyPipeline", () => {
     expect(snapshotInvokedUnderLock).toBe(true);
     // Lock MUST be released in Stage 10 finally
     expect(lockMgr.listActiveLocks()).toHaveLength(0);
+  });
+
+  it("treats unbound sessions (workspace_id=null) as outside-root with unbound FileLockManager leases and reports non-FK audit errors", async () => {
+    const dir = await makeTempDir("bv-pipe3-");
+    const db = await DatabaseAdapter.open({ dbPath: path.join(dir, "brain.db") });
+    openDbs.push(db);
+    const outsideFile = path.join(dir, "outside.txt");
+    await fs.writeFile(outsideFile, "hello", "utf8");
+
+    const lockMgr = new FileLockManager(db);
+    const actionLogRepo = new ActionLogRepository(db);
+    const auditErrors: Array<{ stage: string; message: string }> = [];
+
+    const pipeline = new PolicyPipeline({
+      fileLockManager: lockMgr,
+      redactor: new SecretRedactionFilter(),
+      actionLogRepo,
+      getDaemonState: () => ({ mode: "active", localOnly: false }),
+      getEffectivePolicy: () => validateAndCompilePolicy({ version: 1 }),
+      tier3GateHook: async (req) => {
+        expect(req.riskTrigger).toBe("OUTSIDE_ROOT_FS");
+        return { decision: "approved_once" };
+      },
+      onAuditError: (err, ctx) => {
+        auditErrors.push({
+          stage: ctx.stage,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      },
+    });
+
+    const outsideSensitiveTool: PolicyToolDescriptor<
+      z.infer<typeof FsWriteSchema>,
+      { lockCountDuringExec: number }
+    > = {
+      ...makeFsWriteTool(),
+      classifyRisk: ({ isOutsideWorkspace }) => ({
+        baseTier: isOutsideWorkspace ? 3 : 2,
+        ...(isOutsideWorkspace ? { riskTrigger: "OUTSIDE_ROOT_FS" } : {}),
+        reason: isOutsideWorkspace ? "Outside workspace root" : "Inside root",
+      }),
+    };
+
+    const unboundCtx = makeCallContext({ workspace_id: null });
+    const res = await pipeline.execute(
+      outsideSensitiveTool,
+      { path: outsideFile, content: "updated" },
+      unboundCtx,
+      async () => ({ lockCountDuringExec: lockMgr.listActiveLocks().length }),
+    );
+    expect(res.riskTier).toBe(3);
+    expect(res.output.lockCountDuringExec).toBe(1);
+    expect(lockMgr.listActiveLocks()).toHaveLength(0);
+
+    // Non-FK SQLite failure triggers onAuditError without falling back to null-FK
+    const brokenRepo = {
+      append: () => {
+        const err = new Error("SQLITE_FULL: database or disk is full") as Error & { code?: string };
+        err.code = "SQLITE_FULL";
+        throw err;
+      },
+    } as unknown as ActionLogRepository;
+    const brokenPipeline = new PolicyPipeline({
+      fileLockManager: lockMgr,
+      redactor: new SecretRedactionFilter(),
+      actionLogRepo: brokenRepo,
+      getDaemonState: () => ({ mode: "active", localOnly: false }),
+      getEffectivePolicy: () => validateAndCompilePolicy({ version: 1 }),
+      tier3GateHook: async () => ({ decision: "approved_once" }),
+      onAuditError: (err, ctx) => {
+        auditErrors.push({
+          stage: ctx.stage,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      },
+    });
+    await brokenPipeline.execute(
+      outsideSensitiveTool,
+      { path: outsideFile, content: "updated2" },
+      makeCallContext({ workspace_id: null }),
+      async () => ({ lockCountDuringExec: 1 }),
+    );
+    expect(
+      auditErrors.some((e) => e.stage === "primary" && e.message.includes("SQLITE_FULL")),
+    ).toBe(true);
   });
 });
