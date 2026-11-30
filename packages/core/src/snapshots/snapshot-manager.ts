@@ -158,13 +158,80 @@ function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function assertNoRelativeSymlinkOrJunction(rawPath: string, canonicalWsRoot: string): void {
-  const resolvedTarget = path.isAbsolute(rawPath)
-    ? path.resolve(rawPath)
-    : path.resolve(canonicalWsRoot, rawPath);
+function pathsEqualForHost(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
 
-  const rel = path.relative(canonicalWsRoot, resolvedTarget);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+function hasRelativeEscapeTraversal(rawPath: string): boolean {
+  let depth = 0;
+  for (const seg of rawPath.split(/[\\/]+/)) {
+    if (seg.length === 0 || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      depth -= 1;
+      if (depth < 0) {
+        return true;
+      }
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+}
+
+function assertNoRelativeSymlinkOrJunction(rawPath: string, canonicalWsRoot: string): void {
+  const isAbs = path.isAbsolute(rawPath);
+  if (!isAbs && hasRelativeEscapeTraversal(rawPath)) {
+    throw new PolicyGuardError(
+      "POLICY_DENIED",
+      `Snapshot target path '${rawPath}' escapes workspace root`,
+      { stage: 7, details: { path: rawPath } },
+    );
+  }
+
+  const resolvedTarget = isAbs ? path.resolve(rawPath) : path.resolve(canonicalWsRoot, rawPath);
+  if (!isAbs) {
+    const rel = path.relative(canonicalWsRoot, resolvedTarget);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new PolicyGuardError(
+        "POLICY_DENIED",
+        `Snapshot target path '${rawPath}' escapes workspace root`,
+        { stage: 7, details: { path: rawPath } },
+      );
+    }
+  }
+
+  const parsed = path.parse(resolvedTarget);
+  const remainder = resolvedTarget.slice(parsed.root.length);
+  const allSegments = remainder.split(/[\\/]+/).filter((s) => s.length > 0);
+
+  // Walk prefixes from shallowest to deepest and stop at the FIRST prefix whose native
+  // realpath matches `canonicalWsRoot`. This expands Windows 8.3 short prefixes (e.g.
+  // `RUNNER~1`) and differing case without traversing symlinks/junctions inside the root.
+  let trailingSegments: string[] | null = null;
+  let prefix = parsed.root;
+  for (let i = 0; i <= allSegments.length; i += 1) {
+    if (i > 0) {
+      const seg = allSegments[i - 1];
+      if (seg === undefined) break;
+      prefix = path.join(prefix, seg);
+    }
+
+    let realPrefix: string;
+    try {
+      realPrefix = fsSync.realpathSync.native(prefix);
+    } catch {
+      break;
+    }
+
+    if (pathsEqualForHost(realPrefix, canonicalWsRoot)) {
+      trailingSegments = allSegments.slice(i);
+      break;
+    }
+  }
+
+  if (trailingSegments === null) {
     throw new PolicyGuardError(
       "POLICY_DENIED",
       `Snapshot target path '${rawPath}' escapes workspace root`,
@@ -173,10 +240,7 @@ function assertNoRelativeSymlinkOrJunction(rawPath: string, canonicalWsRoot: str
   }
 
   let cursor = canonicalWsRoot;
-  if (rel.length === 0) return;
-
-  const segments = rel.split(/[\\/]+/).filter((s) => s.length > 0);
-  for (const seg of segments) {
+  for (const seg of trailingSegments) {
     cursor = path.join(cursor, seg);
     try {
       const stat = fsSync.lstatSync(cursor);

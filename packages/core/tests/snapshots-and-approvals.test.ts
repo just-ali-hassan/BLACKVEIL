@@ -308,6 +308,119 @@ describe("SnapshotManager (Tier-2 Shadow Snapshots & Atomic Rollback)", () => {
     expect(fsSync.existsSync(path.join(snapshotsDir, ids[0] ?? ""))).toBe(true);
     expect(fsSync.existsSync(path.join(snapshotsDir, ids[1] ?? ""))).toBe(false);
   });
+
+  it("resolves differing Windows casing and 8.3 short workspace prefixes while still blocking internal/external symlink loops", async () => {
+    const root = await makeTempDir("bv-snap-prefix-test-");
+    const bvHome = path.join(root, "bv-home");
+    const snapshotsDir = path.join(bvHome, "snapshots");
+    const wsRoot = path.join(root, "RepoMixedCase");
+    const outsideDir = path.join(root, "outside");
+    await fs.mkdir(path.join(wsRoot, "src"), { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.mkdir(snapshotsDir, { recursive: true });
+
+    const targetFile = path.join(wsRoot, "src", "app.ts");
+    const outsideFile = path.join(outsideDir, "secret.txt");
+    await fs.writeFile(targetFile, "export const original = true;\n", "utf8");
+    await fs.writeFile(outsideFile, "untouched", "utf8");
+
+    const db = await DatabaseAdapter.open({ dbPath: path.join(bvHome, "brain.db") });
+    openDbs.push(db);
+    const ctx = makeCallContext();
+    const canonicalWsRoot = fsSync.realpathSync.native(wsRoot);
+    const seeded = seedTraceAndSpan(db, canonicalWsRoot, ctx);
+
+    const snapMgr = new SnapshotManager(db, {
+      snapshotsDir,
+      getBlackveilHome: () => bvHome,
+    });
+
+    const candidateTargets: string[] = [path.join("src", "app.ts"), targetFile];
+    let swappedWsPrefix = canonicalWsRoot;
+    if (process.platform === "win32") {
+      const parsed = path.parse(canonicalWsRoot);
+      const flippedDrive =
+        parsed.root[0] === parsed.root[0]?.toUpperCase()
+          ? parsed.root.toLowerCase()
+          : parsed.root.toUpperCase();
+      const flippedRest = canonicalWsRoot
+        .slice(parsed.root.length)
+        .split(/[\\/]+/)
+        .filter((seg) => seg.length > 0)
+        .map((seg) => (seg === seg.toLowerCase() ? seg.toUpperCase() : seg.toLowerCase()));
+      swappedWsPrefix = path.join(flippedDrive, ...flippedRest);
+      candidateTargets.push(path.join(swappedWsPrefix, "src", "app.ts"));
+
+      try {
+        const shortFile = execFileSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-Command",
+            "(New-Object -ComObject Scripting.FileSystemObject).GetFile($env:BV_SHORT_PATH_TARGET).ShortPath",
+          ],
+          {
+            encoding: "utf8",
+            windowsHide: true,
+            env: { ...process.env, BV_SHORT_PATH_TARGET: targetFile },
+          },
+        ).trim();
+        if (shortFile.length > 0 && path.isAbsolute(shortFile) && shortFile !== targetFile) {
+          candidateTargets.push(shortFile);
+        }
+      } catch {
+        // Host/volume without 8.3 lookup support still exercises differing-case matching.
+      }
+    }
+
+    for (const candidate of candidateTargets) {
+      const snap = await snapMgr.capture({
+        workspaceId: seeded.workspaceId,
+        traceId: seeded.traceId,
+        spanId: seeded.spanId,
+        agentId: "claude-code",
+        targetPaths: [candidate],
+      });
+      await fs.writeFile(targetFile, "export const original = false;\n", "utf8");
+      const rb = await snapMgr.rollback(snap.snapshotId);
+      expect(rb.restoredFiles).toBe(1);
+      expect(await fs.readFile(targetFile, "utf8")).toBe("export const original = true;\n");
+    }
+
+    // Internal self-loop and external symlink/junction escapes must still be rejected.
+    const loopPath = path.join(wsRoot, "loop");
+    const extPath = path.join(wsRoot, "ext");
+    if (process.platform === "win32") {
+      execFileSync("cmd", ["/c", "mklink", "/J", loopPath, canonicalWsRoot], { windowsHide: true });
+      execFileSync("cmd", ["/c", "mklink", "/J", extPath, outsideDir], { windowsHide: true });
+    } else {
+      await fs.symlink(canonicalWsRoot, loopPath, "dir");
+      await fs.symlink(outsideDir, extPath, "dir");
+    }
+
+    const loopTarget = path.join(swappedWsPrefix, "loop", "src", "app.ts");
+    const extTarget = path.join(swappedWsPrefix, "ext", "secret.txt");
+
+    await expect(
+      snapMgr.capture({
+        workspaceId: seeded.workspaceId,
+        traceId: seeded.traceId,
+        spanId: seeded.spanId,
+        agentId: "claude-code",
+        targetPaths: [loopTarget],
+      }),
+    ).rejects.toMatchObject({ code: "BLACKLIST_DENIED" });
+
+    await expect(
+      snapMgr.capture({
+        workspaceId: seeded.workspaceId,
+        traceId: seeded.traceId,
+        spanId: seeded.spanId,
+        agentId: "claude-code",
+        targetPaths: [extTarget],
+      }),
+    ).rejects.toMatchObject({ code: "BLACKLIST_DENIED" });
+  });
 });
 
 describe("ApprovalManager & PolicyPipeline Stage 6 TOCTOU / Action Hash Binding", () => {
