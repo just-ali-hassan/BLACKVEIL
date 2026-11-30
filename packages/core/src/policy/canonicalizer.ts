@@ -72,61 +72,132 @@ function stripTrailingSeparators(targetPath: string): string {
   return targetPath;
 }
 
-function detectAncestorSymlinkOrJunction(targetPath: string): boolean {
-  const parsed = path.parse(targetPath);
-  const remainder = targetPath.slice(parsed.root.length);
-  if (!remainder) {
-    return false;
-  }
+const MAX_SYMLINK_DEPTH = 16;
 
-  const parts = remainder.split(/[\\/]+/).filter((part) => part.length > 0);
-  let cursor = parsed.root;
-  for (const part of parts) {
-    cursor = path.join(cursor, part);
-    try {
-      const stat = fsSync.lstatSync(cursor);
-      if (stat.isSymbolicLink()) {
-        return true;
-      }
-    } catch {
-      // Remaining segments do not exist yet on disk.
-      break;
-    }
+function normalizeReadlinkTarget(linkTarget: string): string {
+  // Windows `readlinkSync` on junctions/symlinks may return `\\?\C:\...` verbatim prefixes.
+  if (linkTarget.startsWith("\\\\?\\UNC\\") || linkTarget.startsWith("\\??\\UNC\\")) {
+    return `\\\\${linkTarget.slice(8)}`;
   }
-  return false;
+  if (
+    (linkTarget.startsWith("\\\\?\\") || linkTarget.startsWith("\\??\\")) &&
+    /^[A-Za-z]:[\\/]/.test(linkTarget.slice(4))
+  ) {
+    return linkTarget.slice(4);
+  }
+  return linkTarget;
 }
 
-function resolveNativeWithAncestorFallback(resolvedPath: string): string {
-  if (fsSync.existsSync(resolvedPath)) {
-    return fsSync.realpathSync.native(resolvedPath);
-  }
-
-  const tailSegments: string[] = [];
-  let current = resolvedPath;
-
-  while (!fsSync.existsSync(current)) {
-    const parent = path.dirname(current);
-    if (parent === current) {
-      // Root does not exist (e.g. unmounted drive); return resolved path.
-      return resolvedPath;
-    }
-    const rawSegment = path.basename(current);
-    // Strip Windows Win32 trailing dots/spaces on non-existent segments so `server.pem.`
-    // canonicalizes identically to `server.pem` (matching CreateFileW semantics).
+function normalizeTailSegments(segments: readonly string[], fullPath: string): string[] {
+  return segments.map((rawSegment) => {
     const normalizedSegment = rawSegment.replace(/[. ]+$/, "");
     if (normalizedSegment.length === 0) {
       throw new PolicyGuardError(
         "VALIDATION_ERROR",
         `Invalid Windows trailing-dot/space path segment: '${rawSegment}'`,
-        { stage: 3, details: { path: resolvedPath } },
+        { stage: 3, details: { path: fullPath } },
       );
     }
-    tailSegments.unshift(normalizedSegment);
-    current = parent;
+    return normalizedSegment;
+  });
+}
+
+function resolveNativeAndSymlinks(initialResolvedPath: string): {
+  canonicalPath: string;
+  hadSymlinkOrJunction: boolean;
+} {
+  let currentPath = initialResolvedPath;
+  let hadSymlinkOrJunction = false;
+
+  for (let hop = 0; hop <= MAX_SYMLINK_DEPTH; hop++) {
+    const parsed = path.parse(currentPath);
+    const remainder = currentPath.slice(parsed.root.length);
+    const parts = remainder.split(/[\\/]+/).filter((part) => part.length > 0);
+
+    let cursor = parsed.root;
+    let lastExistingDirOrFile = parsed.root;
+    let tailIndex = parts.length;
+    let followedSymlink = false;
+
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i] as string;
+      cursor = path.join(cursor, part);
+
+      let stat: fsSync.Stats;
+      try {
+        stat = fsSync.lstatSync(cursor);
+      } catch {
+        // Remaining segments [i..end] do not exist on disk.
+        tailIndex = i;
+        break;
+      }
+
+      if (stat.isSymbolicLink()) {
+        hadSymlinkOrJunction = true;
+        if (hop === MAX_SYMLINK_DEPTH) {
+          throw new PolicyGuardError(
+            "VALIDATION_ERROR",
+            `Symlink resolution exceeded ${MAX_SYMLINK_DEPTH} hops for '${initialResolvedPath}'`,
+            { stage: 3, details: { path: initialResolvedPath } },
+          );
+        }
+
+        const remaining = parts.slice(i + 1);
+        try {
+          const nativeTarget = fsSync.realpathSync.native(cursor);
+          currentPath = remaining.length > 0 ? path.join(nativeTarget, ...remaining) : nativeTarget;
+        } catch {
+          // Dangling symlink (`realpathSync.native` fails with ENOENT): inspect target via `readlinkSync`
+          // so dangling symlinks pointing into blacklisted paths or outside workspace cannot slip past!
+          const rawLinkTarget = normalizeReadlinkTarget(fsSync.readlinkSync(cursor));
+          if (
+            /^[\\/]{2}/.test(rawLinkTarget) ||
+            rawLinkTarget.startsWith("\\??\\") ||
+            rawLinkTarget.startsWith("/??/")
+          ) {
+            throw new PolicyGuardError(
+              "BLACKLIST_DENIED",
+              "Symlink target resolves to blocked UNC, device, or NT object namespace",
+              { stage: 3, details: { path: initialResolvedPath } },
+            );
+          }
+          const resolvedTarget = path.isAbsolute(rawLinkTarget)
+            ? path.resolve(rawLinkTarget)
+            : path.resolve(path.dirname(cursor), rawLinkTarget);
+          currentPath =
+            remaining.length > 0 ? path.join(resolvedTarget, ...remaining) : resolvedTarget;
+        }
+        followedSymlink = true;
+        break;
+      }
+
+      lastExistingDirOrFile = cursor;
+    }
+
+    if (followedSymlink) {
+      continue;
+    }
+
+    let realBase: string;
+    try {
+      realBase = fsSync.realpathSync.native(lastExistingDirOrFile);
+    } catch {
+      realBase = lastExistingDirOrFile;
+    }
+
+    const tail = normalizeTailSegments(parts.slice(tailIndex), currentPath);
+    const combined = tail.length > 0 ? path.join(realBase, ...tail) : realBase;
+    return {
+      canonicalPath: stripTrailingSeparators(combined),
+      hadSymlinkOrJunction,
+    };
   }
 
-  const realAncestor = fsSync.realpathSync.native(current);
-  return tailSegments.length > 0 ? path.join(realAncestor, ...tailSegments) : realAncestor;
+  throw new PolicyGuardError(
+    "VALIDATION_ERROR",
+    `Symlink resolution exceeded ${MAX_SYMLINK_DEPTH} hops for '${initialResolvedPath}'`,
+    { stage: 3, details: { path: initialResolvedPath } },
+  );
 }
 
 /**
@@ -198,8 +269,8 @@ export function canonicalizeTargetPath(
     baseResolved = path.resolve(trimmed);
   }
 
-  const hadSymlinkOrJunction = detectAncestorSymlinkOrJunction(baseResolved);
-  const nativeResolved = stripTrailingSeparators(resolveNativeWithAncestorFallback(baseResolved));
+  const { canonicalPath: nativeResolved, hadSymlinkOrJunction } =
+    resolveNativeAndSymlinks(baseResolved);
 
   return {
     rawPath,

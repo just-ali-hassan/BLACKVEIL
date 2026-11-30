@@ -32,6 +32,8 @@ export interface MemorySearchItem extends MemoryRecord {
 
 export interface MemorySearchResult {
   items: MemorySearchItem[];
+  hasMore: boolean;
+  nextCursor: string | null;
   mode: "fts5_only";
   fallback_reason: "vector_index_disabled" | "empty_query";
   latency_ms: number;
@@ -107,6 +109,7 @@ export interface SearchMemoriesOptions {
   sourceAgent?: string;
   includeExpired?: boolean;
   now?: number;
+  cursor?: string;
   limit?: number;
 }
 
@@ -584,6 +587,8 @@ export class MemoryRepository {
     if (sanitized.length === 0) {
       return {
         items: [],
+        hasMore: false,
+        nextCursor: null,
         mode: "fts5_only",
         fallback_reason: "empty_query",
         latency_ms: Math.max(0, Math.round(performance.now() - t0)),
@@ -626,24 +631,47 @@ export class MemoryRepository {
       params.push(options.sourceAgent);
     }
 
+    if (options.cursor !== undefined) {
+      const decoded = decodeCursor(options.cursor);
+      const [cursorScore, cursorSeq] = decoded.k;
+      if (
+        decoded.k.length !== 2 ||
+        typeof cursorScore !== "number" ||
+        typeof cursorSeq !== "number"
+      ) {
+        throw new InvalidCursorError("Expected [bm25Score, seq] numeric keyset cursor");
+      }
+      conditions.push(
+        "(bm25(memories_fts, 3.0, 1.0, 2.0) > ? OR (bm25(memories_fts, 3.0, 1.0, 2.0) = ? AND m.seq < ?))",
+      );
+      params.push(cursorScore, cursorScore, cursorSeq);
+    }
+
     const sql = `
       SELECT m.*, bm25(memories_fts, 3.0, 1.0, 2.0) AS bm25_score
       FROM memories_fts
       JOIN memories m ON m.seq = memories_fts.rowid
       WHERE ${conditions.join(" AND ")}
-      ORDER BY bm25(memories_fts, 3.0, 1.0, 2.0) ASC
+      ORDER BY bm25(memories_fts, 3.0, 1.0, 2.0) ASC, m.seq DESC
       LIMIT ?
     `;
-    params.push(limit);
+    params.push(limit + 1);
 
     const rows = this.db.prepare<unknown[], MemorySearchRow>(sql).all(...params);
-    const items: MemorySearchItem[] = rows.map((row) => ({
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items: MemorySearchItem[] = pageRows.map((row) => ({
       ...mapMemoryRow(row),
       bm25Score: row.bm25_score,
     }));
+    const last = items[items.length - 1];
+    const nextCursor =
+      hasMore && last !== undefined ? encodeCursor([last.bm25Score, last.seq]) : null;
 
     return {
       items,
+      hasMore,
+      nextCursor,
       mode: "fts5_only",
       fallback_reason: "vector_index_disabled",
       latency_ms: Math.max(0, Math.round(performance.now() - t0)),

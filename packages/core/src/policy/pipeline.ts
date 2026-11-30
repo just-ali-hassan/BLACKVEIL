@@ -199,6 +199,15 @@ export interface PolicyPipelineDeps {
   readonly snapshotHook?: SnapshotHook;
   readonly driverWindowMetaResolver?: DriverWindowMetaResolver;
   readonly onSpanFinalize?: (receipt: SpanFinalizeReceipt) => void;
+  readonly onAuditError?: (
+    err: unknown,
+    context: {
+      stage: "primary" | "fallback";
+      traceId: string | null;
+      spanId: string | null;
+      toolName: string;
+    },
+  ) => void;
   readonly now?: () => number;
 }
 
@@ -510,7 +519,7 @@ export class PolicyPipeline {
 
       // Stage 7: File Lease Lock + Pre-Mutation Snapshot Hook (under lock)
       const lockStart = performance.now();
-      if (parsedContext.workspace_id !== null && stage3.lockTargets.length > 0) {
+      if (stage3.lockTargets.length > 0) {
         const now = nowFn();
         for (const target of stage3.lockTargets) {
           const acquired = this.deps.fileLockManager.acquire({
@@ -655,8 +664,48 @@ export class PolicyPipeline {
             },
             createdAt: nowFn(),
           });
-        } catch {
-          // Never mask primary error if DB is closing during teardown
+        } catch (primaryErr) {
+          if (isSqliteForeignKeyError(primaryErr)) {
+            // Unbound global spans lack rows in `traces`/`spans`; retry with null FKs while
+            // preserving trace_id/span_id inside redacted meta so audit entries are not lost.
+            try {
+              this.deps.actionLogRepo.append({
+                traceId: null,
+                spanId: null,
+                workspaceId,
+                eventType: guardCode ?? `TOOL_${descriptor.toolName.toUpperCase()}`,
+                actor: agentId,
+                riskTier: finalTier,
+                status: finalStatus,
+                summary: `${descriptor.toolName} ${finalStatus}${guardCode ? ` (${guardCode})` : ""}`,
+                meta: {
+                  tool_name: descriptor.toolName,
+                  trace_id: traceId,
+                  span_id: spanId,
+                  guard_code: guardCode,
+                  untrusted_source: finalUntrustedSource,
+                  duration_ms: durationMs,
+                  lock_wait_ms: lockWaitMs,
+                  snapshot_id: snapshotId,
+                },
+                createdAt: nowFn(),
+              });
+            } catch (fallbackErr) {
+              this.reportAuditWriteError(fallbackErr, {
+                stage: "fallback",
+                traceId,
+                spanId,
+                toolName: descriptor.toolName,
+              });
+            }
+          } else {
+            this.reportAuditWriteError(primaryErr, {
+              stage: "primary",
+              traceId,
+              spanId,
+              toolName: descriptor.toolName,
+            });
+          }
         }
       }
 
@@ -964,6 +1013,9 @@ export class PolicyPipeline {
         if (!inWs && !inWorktree) {
           isOutsideWorkspace = true;
         }
+      } else {
+        // Unbound session (`workspace_id === null`): fail closed and treat EVERY target path as outside-root.
+        isOutsideWorkspace = true;
       }
 
       if (canonicalScopeRoots && canonicalScopeRoots.length > 0) {
@@ -1134,4 +1186,38 @@ export class PolicyPipeline {
       return true;
     });
   }
+
+  private reportAuditWriteError(
+    err: unknown,
+    ctx: {
+      stage: "primary" | "fallback";
+      traceId: string | null;
+      spanId: string | null;
+      toolName: string;
+    },
+  ): void {
+    const safeMsg = this.deps.redactor.redactText(
+      err instanceof Error ? err.message : String(err),
+    ).text;
+    if (this.deps.onAuditError) {
+      try {
+        this.deps.onAuditError(new Error(safeMsg), ctx);
+      } catch {
+        // Never mask primary tool result or error
+      }
+      return;
+    }
+    if (!/database connection is not open/i.test(safeMsg)) {
+      process.stderr.write(
+        `[blackveil:policy] audit_log ${ctx.stage} write failed (${ctx.toolName}): ${safeMsg}\n`,
+      );
+    }
+  }
+}
+
+function isSqliteForeignKeyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  const msg = err instanceof Error ? err.message : String(err);
+  return code === "SQLITE_CONSTRAINT_FOREIGNKEY" || /FOREIGN KEY constraint failed/i.test(msg);
 }
