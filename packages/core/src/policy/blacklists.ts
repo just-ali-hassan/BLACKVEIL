@@ -36,6 +36,7 @@ export interface BlacklistMatchResult {
 export interface EffectivePolicy {
   readonly version: 1;
   readonly defaultTrustPreset: TrustPreset;
+  readonly approvalTtlMs: number;
   readonly customPaths: readonly string[];
   readonly customWindows: readonly string[];
   readonly customDomains: readonly string[];
@@ -374,6 +375,7 @@ export function validateAndCompilePolicy(rawPolicy: unknown): EffectivePolicy {
   return {
     version: policy.version,
     defaultTrustPreset: policy.default_trust_preset,
+    approvalTtlMs: policy.approval_ttl_ms,
     customPaths: policy.blacklists.paths.map((p) => p.trim()),
     customWindows: policy.blacklists.windows.map((w) => w.trim()),
     customDomains: policy.blacklists.domains.map((d) => d.trim()),

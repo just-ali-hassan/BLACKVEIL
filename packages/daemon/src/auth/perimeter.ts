@@ -1,5 +1,5 @@
-import { createHash, timingSafeEqual } from "node:crypto";
-import { PolicyGuardError, type SecretRedactionFilter } from "@blackveil/core";
+import type { SecretRedactionFilter } from "@blackveil/core";
+import { PolicyGuardError } from "@blackveil/core";
 import {
   type ApiErrorEnvelope,
   type ApiSuccessEnvelope,
@@ -7,14 +7,20 @@ import {
   ERROR_CODE_HTTP_STATUS,
   type ErrorCode,
   generateId,
+  InvalidCursorError,
 } from "@blackveil/shared";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { DaemonLogger } from "../logging/logger.js";
 import { AclTamperedError } from "../security/acl.js";
+import type { LoopbackAuthService, VerifiedSession } from "./session.js";
+
+export type RequestAuthMode = "unauthenticated" | "bearer" | "session";
 
 export interface RequestMetaContext {
   requestId: string;
   startedAtMs: number;
+  authMode: RequestAuthMode;
+  session?: VerifiedSession;
 }
 
 declare module "fastify" {
@@ -91,6 +97,7 @@ export function resolveDevOrigin(env: NodeJS.ProcessEnv = process.env): string |
 export function buildSuccessEnvelope<TData>(
   request: FastifyRequest,
   data: TData,
+  pagination?: { hasMore: boolean; nextCursor: string | null },
 ): ApiSuccessEnvelope<TData> {
   const latencyMs = Math.max(0, Date.now() - request.bvContext.startedAtMs);
   return {
@@ -99,6 +106,14 @@ export function buildSuccessEnvelope<TData>(
     meta: {
       request_id: request.bvContext.requestId,
       latency_ms: latencyMs,
+      ...(pagination !== undefined
+        ? {
+            has_more: pagination.hasMore,
+            ...(pagination.hasMore && pagination.nextCursor !== null
+              ? { next_cursor: pagination.nextCursor }
+              : {}),
+          }
+        : {}),
     },
   };
 }
@@ -126,21 +141,12 @@ export function buildErrorEnvelope(
   };
 }
 
-function sha256Digest(value: string | Buffer): Buffer {
-  return createHash("sha256").update(value).digest();
-}
-
-function timingSafeBearerMatch(
-  headerValue: string | undefined,
-  expectedTokenDigest: Buffer,
-): boolean {
-  if (!headerValue) return false;
+function extractBearerToken(headerValue: string | undefined): string | null {
+  if (!headerValue) return null;
   const prefix = "Bearer ";
-  if (!headerValue.startsWith(prefix)) return false;
+  if (!headerValue.startsWith(prefix)) return null;
   const supplied = headerValue.slice(prefix.length).trim();
-  if (supplied.length === 0) return false;
-  const suppliedDigest = sha256Digest(supplied);
-  return timingSafeEqual(suppliedDigest, expectedTokenDigest);
+  return supplied.length > 0 ? supplied : null;
 }
 
 function hasPayload(request: FastifyRequest): boolean {
@@ -163,7 +169,7 @@ function isJsonContentType(raw: string | undefined): boolean {
 
 export interface PerimeterMiddlewareOptions {
   getBoundPort: () => number;
-  authToken: string;
+  authService: LoopbackAuthService;
   devOrigin: string | null;
   redactor: SecretRedactionFilter;
   logger: DaemonLogger;
@@ -171,27 +177,51 @@ export interface PerimeterMiddlewareOptions {
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
+function isUnauthenticatedRoute(method: string, routePath: string): boolean {
+  if (method === "GET" && (routePath === "/healthz" || routePath === "/auth/callback")) {
+    return true;
+  }
+  if (method === "POST" && routePath === "/api/v1/auth/session") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Enforces strict CLI Bearer authentication (`auth.token`) on daemon-lifecycle
+ * and ticket-minting endpoints (`docs/API.md` §2). Browser session cookies fail with `403`.
+ */
+export function requireCliBearer(request: FastifyRequest): void {
+  if (request.bvContext.authMode !== "bearer") {
+    throw new HttpApiError(
+      "INVALID_ORIGIN",
+      "Browser session cookies are not permitted on CLI Bearer endpoints",
+    );
+  }
+}
+
 /**
  * Registers loopback Host/Origin checks, global headers, zero-CORS stripping,
- * `Content-Type: application/json` mutation enforcement, Bearer auth, and redacted error handler.
+ * `Content-Type: application/json` mutation enforcement, Bearer + session/CSRF auth,
+ * and redacted error handler.
  */
 export function registerPerimeterAndAuth(
   app: FastifyInstance,
   options: PerimeterMiddlewareOptions,
 ): void {
-  const expectedTokenDigest = sha256Digest(options.authToken);
-
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const requestId = generateId("req");
     request.bvContext = {
       requestId,
       startedAtMs: Date.now(),
+      authMode: "unauthenticated",
     };
 
     reply.header("Cache-Control", "no-store");
     reply.header("X-Request-Id", requestId);
     reply.header("X-Blackveil-Api-Version", BLACKVEIL_API_VERSION);
 
+    const routePath = request.url.split("?")[0] ?? request.url;
     const boundPort = options.getBoundPort();
     const expectedHost = `127.0.0.1:${boundPort}`;
     const hostHeader = request.headers.host;
@@ -205,7 +235,7 @@ export function registerPerimeterAndAuth(
         component: "auth.perimeter",
         requestId,
         errorCode: "INVALID_ORIGIN",
-        summary: `Rejected request with mismatched Host header (${request.method} ${request.url})`,
+        summary: `Rejected request with mismatched Host header (${request.method} ${routePath})`,
       });
       throw new HttpApiError("INVALID_ORIGIN", "Invalid Host header");
     }
@@ -228,16 +258,10 @@ export function registerPerimeterAndAuth(
           component: "auth.perimeter",
           requestId,
           errorCode: "INVALID_ORIGIN",
-          summary: `Rejected request with disallowed Origin header (${request.method} ${request.url})`,
+          summary: `Rejected request with disallowed Origin header (${request.method} ${routePath})`,
         });
         throw new HttpApiError("INVALID_ORIGIN", "Invalid Origin header");
       }
-    }
-
-    // Unauthenticated allowlist (strictly minimal liveness only)
-    const routePath = request.url.split("?")[0] ?? request.url;
-    if (request.method === "GET" && routePath === "/healthz") {
-      return;
     }
 
     // Enforce Content-Type: application/json on mutations carrying payloads or declaring a non-JSON content-type.
@@ -254,8 +278,18 @@ export function registerPerimeterAndAuth(
       }
     }
 
-    // Verify Bearer token via fixed-length SHA-256 + crypto.timingSafeEqual
-    if (!timingSafeBearerMatch(request.headers.authorization, expectedTokenDigest)) {
+    // Unauthenticated allowlist (strictly minimal liveness & bootstrap handshake)
+    if (isUnauthenticatedRoute(request.method, routePath)) {
+      return;
+    }
+
+    // Mode 1: CLI / Daemon Bearer `auth.token`
+    const bearerCandidate = extractBearerToken(request.headers.authorization);
+    if (bearerCandidate !== null) {
+      if (options.authService.verifyRawAuthToken(bearerCandidate)) {
+        request.bvContext.authMode = "bearer";
+        return;
+      }
       options.logger.auditSecurity({
         eventType: "AUTH_FAILED",
         actor: "http_client",
@@ -264,10 +298,82 @@ export function registerPerimeterAndAuth(
         component: "auth.perimeter",
         requestId,
         errorCode: "UNAUTHORIZED",
-        summary: `Rejected unauthorized request (${request.method} ${routePath})`,
+        summary: `Rejected invalid Bearer token (${request.method} ${routePath})`,
       });
-      throw new HttpApiError("UNAUTHORIZED", "Missing or invalid Bearer token");
+      throw new HttpApiError("UNAUTHORIZED", "Invalid Bearer token");
     }
+
+    // Mode 2: Loopback browser `bv_session` cookie + bound `X-Blackveil-Csrf` on mutations
+    const rawCookie = options.authService.extractSessionCookie(request.headers.cookie);
+    if (rawCookie !== null) {
+      const verifiedSession = options.authService.verifySessionCookie(rawCookie);
+      if (!verifiedSession) {
+        options.logger.auditSecurity({
+          eventType: "AUTH_FAILED",
+          actor: "browser_client",
+          status: "denied",
+          level: "warn",
+          component: "auth.perimeter",
+          requestId,
+          errorCode: "UNAUTHORIZED",
+          summary: `Rejected invalid or revoked session cookie (${request.method} ${routePath})`,
+        });
+        throw new HttpApiError("UNAUTHORIZED", "Invalid or expired browser session");
+      }
+
+      const secFetchSite = request.headers["sec-fetch-site"];
+      if (
+        typeof secFetchSite === "string" &&
+        secFetchSite !== "same-origin" &&
+        secFetchSite !== "none"
+      ) {
+        options.logger.auditSecurity({
+          eventType: "INVALID_ORIGIN",
+          actor: "browser_client",
+          status: "denied",
+          level: "warn",
+          component: "auth.perimeter",
+          requestId,
+          errorCode: "INVALID_ORIGIN",
+          summary: `Rejected cross-site Sec-Fetch-Site header (${request.method} ${routePath})`,
+        });
+        throw new HttpApiError("INVALID_ORIGIN", "Cross-site browser request rejected");
+      }
+
+      if (MUTATION_METHODS.has(request.method)) {
+        const csrfHeaderRaw = request.headers["x-blackveil-csrf"];
+        const suppliedCsrf = Array.isArray(csrfHeaderRaw) ? csrfHeaderRaw[0] : csrfHeaderRaw;
+        if (!options.authService.verifyCsrfHeader(verifiedSession, suppliedCsrf)) {
+          options.logger.auditSecurity({
+            eventType: "AUTH_FAILED",
+            actor: "browser_client",
+            status: "denied",
+            level: "warn",
+            component: "auth.perimeter",
+            requestId,
+            errorCode: "INVALID_ORIGIN",
+            summary: `Rejected session mutation with missing or invalid X-Blackveil-Csrf (${request.method} ${routePath})`,
+          });
+          throw new HttpApiError("INVALID_ORIGIN", "Missing or invalid X-Blackveil-Csrf header");
+        }
+      }
+
+      request.bvContext.authMode = "session";
+      request.bvContext.session = verifiedSession;
+      return;
+    }
+
+    options.logger.auditSecurity({
+      eventType: "AUTH_FAILED",
+      actor: "http_client",
+      status: "denied",
+      level: "warn",
+      component: "auth.perimeter",
+      requestId,
+      errorCode: "UNAUTHORIZED",
+      summary: `Rejected unauthenticated request (${request.method} ${routePath})`,
+    });
+    throw new HttpApiError("UNAUTHORIZED", "Missing or invalid authentication credentials");
   });
 
   app.addHook("onSend", async (_request, reply, payload) => {
@@ -276,7 +382,7 @@ export function registerPerimeterAndAuth(
     reply.removeHeader("access-control-allow-credentials");
     reply.removeHeader("access-control-allow-headers");
     reply.removeHeader("access-control-allow-methods");
-    if (!reply.getHeader("content-type")) {
+    if (reply.statusCode !== 302 && !reply.getHeader("content-type")) {
       reply.header("Content-Type", "application/json; charset=utf-8");
     }
     return payload;
@@ -317,6 +423,12 @@ export function registerPerimeterAndAuth(
           ...(err.details !== undefined ? { details: err.details } : {}),
         }),
       );
+    }
+
+    if (err instanceof InvalidCursorError) {
+      return reply
+        .code(400)
+        .send(buildErrorEnvelope(requestId, "INVALID_CURSOR", err.message, options.redactor));
     }
 
     if (err instanceof AclTamperedError) {

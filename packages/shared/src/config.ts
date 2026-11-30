@@ -135,6 +135,7 @@ export const PolicyYamlSchema = z
   .object({
     version: z.literal(1),
     default_trust_preset: TrustPresetSchema.default("balanced"),
+    approval_ttl_ms: z.number().int().positive().max(3_600_000).default(300_000),
     blacklists: PolicyBlacklistsSchema.default({ paths: [], windows: [], domains: [] }),
   })
   .strict();

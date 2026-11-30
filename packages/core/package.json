@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./approvals": {
+      "types": "./dist/approvals.d.ts",
+      "import": "./dist/approvals.js"
+    },
     "./locks": {
       "types": "./dist/locks.d.ts",
       "import": "./dist/locks.js"
@@ -23,6 +27,10 @@
     "./redaction": {
       "types": "./dist/redaction.d.ts",
       "import": "./dist/redaction.js"
+    },
+    "./snapshots": {
+      "types": "./dist/snapshots.d.ts",
+      "import": "./dist/snapshots.js"
     },
     "./sync": {
       "types": "./dist/sync.d.ts",
