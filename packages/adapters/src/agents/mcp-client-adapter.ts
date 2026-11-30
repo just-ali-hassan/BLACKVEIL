@@ -57,6 +57,21 @@ export interface McpClientAdapterOptions {
   readonly getDaemonPort?: () => number;
   readonly fetchFn?: typeof fetch;
   readonly lookupFn?: DnsLookupFn;
+  readonly signDelegationCallSig?: (payload: {
+    traceId: string;
+    spanId: string;
+    depth: number;
+    parentAgent: string;
+    clientId: string;
+    callChain?: readonly string[];
+    remainingTokens?: number;
+    remainingUsd?: number;
+    untrustedSource?: string | null;
+    workspaceId?: string | null;
+    scopePaths?: readonly string[];
+    worktreePath?: string;
+    ttlMs?: number;
+  }) => string;
   readonly onSecurityAudit?: (event: {
     eventType: string;
     errorCode?: string;
@@ -178,6 +193,7 @@ export class McpClientAdapter implements AgentAdapter {
   private readonly getDaemonPort: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly lookupFn: DnsLookupFn | undefined;
+  private readonly signDelegationCallSig: McpClientAdapterOptions["signDelegationCallSig"];
   private readonly onSecurityAudit: McpClientAdapterOptions["onSecurityAudit"];
 
   private nextRpcId = 1;
@@ -207,6 +223,7 @@ export class McpClientAdapter implements AgentAdapter {
     this.getDaemonPort = options.getDaemonPort ?? (() => 0);
     this.fetchFn = options.fetchFn ?? fetch;
     this.lookupFn = options.lookupFn;
+    this.signDelegationCallSig = options.signDelegationCallSig;
     this.onSecurityAudit = options.onSecurityAudit;
   }
 
@@ -229,7 +246,11 @@ export class McpClientAdapter implements AgentAdapter {
     };
   }
 
-  private async ensureConnected(signal?: AbortSignal, timeoutMsOverride?: number): Promise<void> {
+  private async ensureConnected(
+    signal?: AbortSignal,
+    timeoutMsOverride?: number,
+    delegationContext?: { callCtx: CallContext; cwd?: string },
+  ): Promise<void> {
     if (this.getLocalOnly() && !this.agent.local_only_compatible) {
       const reason = `MCP server '${this.agentId}' (${this.agent.config.network_scope}) blocked in Local-Only Mode`;
       this.onSecurityAudit?.({
@@ -272,7 +293,7 @@ export class McpClientAdapter implements AgentAdapter {
         this.cachedHttpApiKey = key;
       }
     } else {
-      await this.spawnStdioServer();
+      await this.spawnStdioServer(delegationContext, signal);
     }
 
     const timeoutMs = timeoutMsOverride ?? this.agent.timeout_ms;
@@ -288,6 +309,7 @@ export class McpClientAdapter implements AgentAdapter {
       },
       timeoutMs,
       signal,
+      delegationContext?.callCtx,
     )) as { serverInfo?: { version?: string; name?: string } } | undefined;
 
     this.serverVersion = initResult?.serverInfo?.version ?? initResult?.serverInfo?.name ?? null;
@@ -295,7 +317,19 @@ export class McpClientAdapter implements AgentAdapter {
     this.initialized = true;
   }
 
-  private async spawnStdioServer(): Promise<void> {
+  private async spawnStdioServer(
+    delegationContext?: {
+      callCtx: CallContext;
+      cwd?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      throw new PolicyGuardError("IDLE_TIMEOUT", `Stdio MCP server '${this.agentId}' aborted`, {
+        stage: 8,
+      });
+    }
+
     const driver = this.getDriverClient();
     if (driver?.currentStatus !== "ready") {
       throw new PolicyGuardError(
@@ -322,6 +356,34 @@ export class McpClientAdapter implements AgentAdapter {
       CI: "1",
     };
 
+    if (delegationContext?.callCtx) {
+      const ctx = delegationContext.callCtx;
+      envOverrides.BLACKVEIL_TRACE_ID = ctx.trace_id;
+      envOverrides.BLACKVEIL_SPAN_ID = ctx.span_id;
+      envOverrides.BLACKVEIL_DEPTH = String(ctx.depth);
+      envOverrides.BLACKVEIL_PARENT_AGENT = ctx.agent_id;
+      envOverrides.BLACKVEIL_CLIENT_ID = this.agentId;
+      if (this.signDelegationCallSig) {
+        envOverrides.BLACKVEIL_CALL_SIG = this.signDelegationCallSig({
+          traceId: ctx.trace_id,
+          spanId: ctx.span_id,
+          depth: ctx.depth,
+          parentAgent: ctx.agent_id,
+          clientId: this.agentId,
+          callChain: ctx.call_chain,
+          remainingTokens: ctx.remaining_tokens,
+          remainingUsd: ctx.remaining_usd,
+          untrustedSource: ctx.untrusted_source,
+          workspaceId: ctx.workspace_id,
+          ...(ctx.scope_paths !== undefined ? { scopePaths: ctx.scope_paths } : {}),
+          ...(ctx.effective_workspace_root !== undefined
+            ? { worktreePath: ctx.effective_workspace_root }
+            : {}),
+          ttlMs: this.agent.timeout_ms + 60_000,
+        });
+      }
+    }
+
     if (this.agent.config.secret_ref) {
       const secretVal = await this.secretResolver.resolveSecretRef(this.agent.config.secret_ref);
       if (secretVal === null || secretVal.length === 0) {
@@ -336,6 +398,12 @@ export class McpClientAdapter implements AgentAdapter {
       envOverrides[envName] = secretVal;
     }
 
+    if (signal?.aborted) {
+      throw new PolicyGuardError("IDLE_TIMEOUT", `Stdio MCP server '${this.agentId}' aborted`, {
+        stage: 8,
+      });
+    }
+
     const spanId = `spn_mcp_${this.agentId}_${Date.now()}`;
     this.stdioSpanId = spanId;
     this.stdioStdoutBuf = "";
@@ -347,11 +415,21 @@ export class McpClientAdapter implements AgentAdapter {
       span_id: spanId,
       cmd: command,
       args: [...this.agent.config.args],
-      cwd: process.cwd(),
+      cwd: delegationContext?.cwd ?? process.cwd(),
       env_allowlist: buildStdioAllowlist(this.agent.config.env_allowlist),
       env_overrides: envOverrides,
       pty: false,
     });
+    if (signal?.aborted) {
+      await driver.proc.killJob({ job_id: spawned.job_id, reason: "aborted" }).catch(() => {});
+      this.offProcOutput?.();
+      this.offProcOutput = null;
+      this.offJobExited?.();
+      this.offJobExited = null;
+      throw new PolicyGuardError("IDLE_TIMEOUT", `Stdio MCP server '${this.agentId}' aborted`, {
+        stage: 8,
+      });
+    }
     this.stdioJobId = spawned.job_id;
   }
 
@@ -452,6 +530,9 @@ export class McpClientAdapter implements AgentAdapter {
   ): Promise<void> {
     const payload = { jsonrpc: "2.0", method, params };
     if (this.agent.config.mcp_mode === "stdio") {
+      if (signal?.aborted) {
+        throw new PolicyGuardError("IDLE_TIMEOUT", `MCP RPC '${method}' aborted`, { stage: 8 });
+      }
       const driver = this.getDriverClient();
       if (driver?.currentStatus !== "ready" || !this.stdioJobId) return;
       await driver.proc.writeStdin({
@@ -493,11 +574,15 @@ export class McpClientAdapter implements AgentAdapter {
     params: Record<string, unknown>,
     timeoutMs: number,
     signal?: AbortSignal,
+    callCtx?: CallContext,
   ): Promise<unknown> {
     const id = this.nextRpcId++;
     const payload = { jsonrpc: "2.0", id, method, params };
 
     if (this.agent.config.mcp_mode === "stdio") {
+      if (signal?.aborted) {
+        throw new PolicyGuardError("IDLE_TIMEOUT", `MCP RPC '${method}' aborted`, { stage: 8 });
+      }
       const driver = this.getDriverClient();
       if (driver?.currentStatus !== "ready" || !this.stdioJobId) {
         throw new PolicyGuardError("SAFE_MODE_ACTIVE", "Stdio MCP process is not running", {
@@ -588,6 +673,30 @@ export class McpClientAdapter implements AgentAdapter {
       };
       if (this.httpSessionId) headers["Mcp-Session-Id"] = this.httpSessionId;
       if (this.cachedHttpApiKey) headers.Authorization = `Bearer ${this.cachedHttpApiKey}`;
+      if (callCtx && this.signDelegationCallSig) {
+        headers["X-Blackveil-Trace-Id"] = callCtx.trace_id;
+        headers["X-Blackveil-Span-Id"] = callCtx.span_id;
+        headers["X-Blackveil-Depth"] = String(callCtx.depth);
+        headers["X-Blackveil-Parent-Agent"] = callCtx.agent_id;
+        headers["X-Blackveil-Client-Id"] = this.agentId;
+        headers["X-Blackveil-Call-Sig"] = this.signDelegationCallSig({
+          traceId: callCtx.trace_id,
+          spanId: callCtx.span_id,
+          depth: callCtx.depth,
+          parentAgent: callCtx.agent_id,
+          clientId: this.agentId,
+          callChain: callCtx.call_chain,
+          remainingTokens: callCtx.remaining_tokens,
+          remainingUsd: callCtx.remaining_usd,
+          untrustedSource: callCtx.untrusted_source,
+          workspaceId: callCtx.workspace_id,
+          ...(callCtx.scope_paths !== undefined ? { scopePaths: callCtx.scope_paths } : {}),
+          ...(callCtx.effective_workspace_root !== undefined
+            ? { worktreePath: callCtx.effective_workspace_root }
+            : {}),
+          ttlMs: this.agent.timeout_ms + 60_000,
+        });
+      }
 
       const res = await this.fetchFn(fetchUrl.href, {
         method: "POST",
@@ -673,8 +782,12 @@ export class McpClientAdapter implements AgentAdapter {
     }
   }
 
-  private async fetchLiveRawTools(signal?: AbortSignal, timeoutMs?: number): Promise<RawMcpTool[]> {
-    await this.ensureConnected(signal, timeoutMs);
+  private async fetchLiveRawTools(
+    signal?: AbortSignal,
+    timeoutMs?: number,
+    delegationContext?: { callCtx: CallContext; cwd?: string },
+  ): Promise<RawMcpTool[]> {
+    await this.ensureConnected(signal, timeoutMs, delegationContext);
     const res = (await this.sendRpc(
       "tools/list",
       {},
@@ -834,6 +947,7 @@ export class McpClientAdapter implements AgentAdapter {
     callCtx: CallContext,
     signal?: AbortSignal,
     onEvent?: (event: AgentStreamEvent) => void,
+    cwd?: string,
   ): Promise<AgentInvocationResult> {
     const startedAt = performance.now();
 
@@ -845,7 +959,10 @@ export class McpClientAdapter implements AgentAdapter {
       );
     }
 
-    const liveTools = await this.fetchLiveRawTools(signal);
+    const liveTools = await this.fetchLiveRawTools(signal, undefined, {
+      callCtx,
+      ...(cwd !== undefined ? { cwd } : {}),
+    });
     const liveTool = liveTools.find((t) => t.name === toolName);
     if (!liveTool) {
       throw new PolicyGuardError(
@@ -944,6 +1061,7 @@ export class McpClientAdapter implements AgentAdapter {
       { name: toolName, arguments: args },
       this.agent.timeout_ms,
       signal,
+      callCtx,
     );
 
     const { text: safeText } = extractMcpContentText(rpcResult, this.redactor);
@@ -1011,7 +1129,14 @@ export class McpClientAdapter implements AgentAdapter {
       );
     }
 
-    return this.callTool(toolName, toolArgs, callCtx, signal, onEvent);
+    return this.callTool(
+      toolName,
+      toolArgs,
+      callCtx,
+      signal,
+      onEvent,
+      task.cwd ?? task.workspaceRoot,
+    );
   }
 
   async healthCheck(signal?: AbortSignal): Promise<AgentHealthCheckResult> {

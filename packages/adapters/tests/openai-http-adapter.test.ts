@@ -390,4 +390,58 @@ describe("OpenAiHttpAdapter (127.0.0.1 mock server & Local-Only guard)", () => {
     expect(seenUrls[0]).toBe("http://127.0.0.1:11434/v1/chat/completions");
     expect(seenHosts[0]).toBe("localhost:11434");
   });
+
+  it("redacts secrets split across adjacent SSE token deltas before emitting onEvent/assistant_delta", async () => {
+    const redactor = new SecretRedactionFilter();
+    const splitVault = "bv_sse_split_secret_9988776655";
+    redactor.registerSecret(splitVault, "test-sse");
+    const secretResolver = new EnvAndStoreSecretResolver({ redactor, env: {} });
+
+    const sseMock = await startMockServer((req, res) => {
+      if (req.url === "/v1/chat/completions") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "prefix sk-ant-" } }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "api03-1234567890abcdef123456 middle " } }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "bv_sse_split_" } }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "secret_9988776655\n" } }] })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const agent = makeHttpAgent("custom/sse-split-secret", {
+      network_scope: "local",
+      base_url: sseMock.baseUrl,
+    });
+    const adapter = new OpenAiHttpAdapter({ agent, secretResolver, redactor });
+    const streamedTexts: string[] = [];
+
+    const res = await adapter.invoke(
+      { prompt: "split" },
+      makeCallCtx("custom/sse-split-secret"),
+      new AbortController().signal,
+      (evt) => {
+        if (evt.type === "assistant_delta") {
+          streamedTexts.push(evt.text);
+        }
+      },
+    );
+
+    const joined = streamedTexts.join("");
+    expect(joined).not.toContain(splitVault);
+    expect(joined).not.toContain("1234567890abcdef");
+    expect(joined).toContain("[REDACTED:ANTHROPIC_KEY]");
+    expect(joined).toContain("[REDACTED:VAULT_SECRET]");
+    expect(res.outputText).not.toContain(splitVault);
+  });
 });

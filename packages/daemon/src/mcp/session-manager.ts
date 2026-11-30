@@ -70,6 +70,13 @@ export interface McpSession {
   readonly traceId: string;
   readonly authMode: "bearer" | "session";
   readonly authSessionId: string | null;
+  readonly delegated: boolean;
+  readonly delegatedDepth: number;
+  readonly parentSpanId: string | null;
+  readonly delegatedSpanId: string | null;
+  readonly callChain: readonly string[];
+  readonly scopePaths: readonly string[] | undefined;
+  readonly worktreePath: string | null;
   workspaceId: string | null;
   untrustedSource: string | null;
   remainingTokens: number;
@@ -112,7 +119,15 @@ export class McpSessionManager {
     authSessionId: string | null;
     maxTokens: number;
     maxUsd: number;
+    traceId?: string;
     untrustedSource?: string | null;
+    delegated?: boolean;
+    delegatedDepth?: number;
+    parentSpanId?: string | null;
+    delegatedSpanId?: string | null;
+    callChain?: readonly string[];
+    scopePaths?: readonly string[] | undefined;
+    worktreePath?: string | null;
   }): McpSession {
     const now = this.now();
     this.evictExpired(now);
@@ -129,9 +144,16 @@ export class McpSessionManager {
       instanceId: this.instanceId,
       clientId: params.clientId,
       profile: params.profile,
-      traceId: generateId("trc"),
+      traceId: params.traceId ?? generateId("trc"),
       authMode: params.authMode,
       authSessionId: params.authSessionId,
+      delegated: params.delegated ?? false,
+      delegatedDepth: params.delegatedDepth ?? 0,
+      parentSpanId: params.parentSpanId ?? null,
+      delegatedSpanId: params.delegatedSpanId ?? null,
+      callChain: params.callChain ? [...params.callChain] : [params.clientId],
+      scopePaths: params.scopePaths ? [...params.scopePaths] : undefined,
+      worktreePath: params.worktreePath ?? null,
       workspaceId: params.workspaceId,
       untrustedSource: params.untrustedSource ?? null,
       remainingTokens: Math.max(0, params.maxTokens),

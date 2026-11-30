@@ -71,6 +71,8 @@ export const CallContextSchema = z
     workspace_id: WorkspaceIdSchema.nullable().default(null),
     trust_preset: TrustPresetSchema.default("balanced"),
     scope_paths: z.array(z.string().min(1)).optional(),
+    worktree_span_id: SpanIdSchema.optional(),
+    effective_workspace_root: z.string().min(1).optional(),
     trace_grants: z.array(TraceGrantSchema).default([]),
   })
   .strict();

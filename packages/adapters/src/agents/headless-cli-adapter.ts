@@ -11,6 +11,7 @@ import {
   PolicyGuardError,
   type SecretRedactionFilter,
   type SecretResolver,
+  StreamingRedactorBuffer,
   wrapUntrustedData,
 } from "@blackveil/core";
 import type { CallContext, CliAgentConfig, MergedAgentEntry } from "@blackveil/shared";
@@ -80,6 +81,14 @@ export interface HeadlessCliAdapterOptions {
     depth: number;
     parentAgent: string;
     clientId: string;
+    callChain?: readonly string[];
+    remainingTokens?: number;
+    remainingUsd?: number;
+    untrustedSource?: string | null;
+    workspaceId?: string | null;
+    scopePaths?: readonly string[];
+    worktreePath?: string;
+    ttlMs?: number;
   }) => string;
 }
 
@@ -301,7 +310,7 @@ export class HeadlessCliAdapter implements AgentAdapter {
 
     assertDirectExecutable(this.agent.config.command, this.agent.config.args);
 
-    const parentAgent = callCtx.call_chain[callCtx.call_chain.length - 1] ?? callCtx.agent_id;
+    const parentAgent = callCtx.agent_id;
     // Resolve secret_ref strictly on demand and register BEFORE spawning or reading output.
     const envOverrides: Record<string, string> = {
       TERM: "dumb",
@@ -311,6 +320,7 @@ export class HeadlessCliAdapter implements AgentAdapter {
       BLACKVEIL_SPAN_ID: callCtx.span_id,
       BLACKVEIL_DEPTH: String(callCtx.depth),
       BLACKVEIL_PARENT_AGENT: parentAgent,
+      BLACKVEIL_CLIENT_ID: this.agentId,
     };
 
     if (this.signDelegationCallSig) {
@@ -320,6 +330,16 @@ export class HeadlessCliAdapter implements AgentAdapter {
         depth: callCtx.depth,
         parentAgent,
         clientId: this.agentId,
+        callChain: callCtx.call_chain,
+        remainingTokens: callCtx.remaining_tokens,
+        remainingUsd: callCtx.remaining_usd,
+        untrustedSource: callCtx.untrusted_source,
+        workspaceId: callCtx.workspace_id,
+        ...(callCtx.scope_paths !== undefined ? { scopePaths: callCtx.scope_paths } : {}),
+        ...(callCtx.effective_workspace_root !== undefined
+          ? { worktreePath: callCtx.effective_workspace_root }
+          : {}),
+        ttlMs: this.agent.timeout_ms + 60_000,
       });
     }
 
@@ -387,10 +407,27 @@ export class HeadlessCliAdapter implements AgentAdapter {
     const stderrChunks: string[] = [];
     const events: AgentStreamEvent[] = [];
     const streamedDeltas: string[] = [];
+    const stdoutStreamRedactor = new StreamingRedactorBuffer(this.redactor);
+    const stderrStreamRedactor = new StreamingRedactorBuffer(this.redactor);
     let finalResultFromStream: string | null = null;
     let streamUsage: AgentUsageMetrics | null = null;
     let lineBuffer = "";
     let totalOutputBytes = 0;
+
+    const appendCappedText = (targetChunks: string[], text: string): string => {
+      if (text.length === 0 || totalOutputBytes >= MAX_OUTPUT_BYTES) {
+        return "";
+      }
+      const chunkBytes = Buffer.byteLength(text, "utf8");
+      const remaining = MAX_OUTPUT_BYTES - totalOutputBytes;
+      const accepted =
+        chunkBytes <= remaining
+          ? text
+          : Buffer.from(text, "utf8").subarray(0, remaining).toString("utf8");
+      totalOutputBytes += Buffer.byteLength(accepted, "utf8");
+      targetChunks.push(accepted);
+      return accepted;
+    };
 
     let resolveExit!: (evt: JobExitedNotification) => void;
     let rejectExit!: (err: Error) => void;
@@ -471,25 +508,21 @@ export class HeadlessCliAdapter implements AgentAdapter {
 
       const rawText =
         evt.encoding === "base64" ? Buffer.from(evt.chunk, "base64").toString("utf8") : evt.chunk;
-      const safeText = this.redactor.redactText(rawText).text;
 
-      const chunkBytes = Buffer.byteLength(safeText, "utf8");
-      if (totalOutputBytes < MAX_OUTPUT_BYTES) {
-        const remaining = MAX_OUTPUT_BYTES - totalOutputBytes;
-        const accepted =
-          chunkBytes <= remaining
-            ? safeText
-            : Buffer.from(safeText, "utf8").subarray(0, remaining).toString("utf8");
-        totalOutputBytes += Buffer.byteLength(accepted, "utf8");
-        if (evt.stream === "stderr") {
-          stderrChunks.push(accepted);
-          emitEvent({ type: "stderr_diagnostic", text: accepted });
-        } else {
-          stdoutChunks.push(accepted);
+      if (evt.stream === "stderr") {
+        const safeText = stderrStreamRedactor.push(rawText);
+        if (safeText.length > 0) {
+          const accepted = appendCappedText(stderrChunks, safeText);
+          if (accepted.length > 0) {
+            emitEvent({ type: "stderr_diagnostic", text: accepted });
+          }
         }
+        return;
       }
 
-      if (evt.stream !== "stderr") {
+      const safeText = stdoutStreamRedactor.push(rawText);
+      if (safeText.length > 0) {
+        appendCappedText(stdoutChunks, safeText);
         lineBuffer += safeText;
         if (Buffer.byteLength(lineBuffer, "utf8") > MAX_LINE_BUFFER_BYTES) {
           lineBuffer = Buffer.from(lineBuffer, "utf8")
@@ -598,6 +631,19 @@ export class HeadlessCliAdapter implements AgentAdapter {
       }
 
       const exitEvt = await exitPromise;
+
+      const remOut = stdoutStreamRedactor.flush();
+      if (remOut.length > 0) {
+        appendCappedText(stdoutChunks, remOut);
+        lineBuffer += remOut;
+      }
+      const remErr = stderrStreamRedactor.flush();
+      if (remErr.length > 0) {
+        const acceptedErr = appendCappedText(stderrChunks, remErr);
+        if (acceptedErr.length > 0) {
+          emitEvent({ type: "stderr_diagnostic", text: acceptedErr });
+        }
+      }
 
       if (lineBuffer.trim().length > 0) {
         processStdoutLine(lineBuffer);

@@ -1,5 +1,6 @@
 import { PolicyGuardError } from "@blackveil/core";
 import type { CallContext } from "@blackveil/shared";
+import { createDelegationTools } from "./delegation-tools.js";
 import { createFsTools } from "./fs-tools.js";
 import { createMemoryTools } from "./memory-tools.js";
 import { createShellTools } from "./shell-tools.js";
@@ -43,6 +44,7 @@ export class McpToolRegistry {
   constructor() {
     this.orderedTools = [
       ...createMemoryTools(),
+      ...createDelegationTools(),
       ...createFsTools(),
       ...createShellTools(),
       ...createSnapshotTools(),
@@ -123,7 +125,7 @@ export class McpToolRegistry {
       const redactedStructured = params.runtime.redactor.redactValue(structured).value;
       const textPayload =
         pipelineResult.wrappedUntrustedText !== null
-          ? `${pipelineResult.wrappedUntrustedText}\n\n${JSON.stringify(redactedStructured)}`
+          ? `${pipelineResult.wrappedUntrustedText}\n\n${JSON.stringify(stripUntrustedBodyFieldsForTextSummary(redactedStructured))}`
           : JSON.stringify(redactedStructured);
 
       const safeText = params.runtime.redactor.redactText(textPayload).text;
@@ -133,7 +135,11 @@ export class McpToolRegistry {
         structuredContent: redactedStructured,
       };
     } catch (err) {
-      const errorPayload = this.formatToolError(err, params.runtime);
+      const errUntrusted = resolveErrorUntrustedSource(err, params.callContext, params.runtime);
+      const errorPayload = {
+        ...this.formatToolError(err, params.runtime),
+        ...(errUntrusted !== null ? { untrusted_source: errUntrusted } : {}),
+      };
       const redactedError = params.runtime.redactor.redactValue(errorPayload).value;
       const text = params.runtime.redactor.redactText(JSON.stringify(redactedError)).text;
 
@@ -172,4 +178,55 @@ export class McpToolRegistry {
       },
     };
   }
+}
+
+const UNTRUSTED_RAW_TEXT_KEYS = new Set([
+  "output_text",
+  "content",
+  "diff_text",
+  "status_porcelain",
+  "text",
+  "snapshot",
+  "ocr_text",
+]);
+
+function stripUntrustedBodyFieldsForTextSummary(
+  structured: Record<string, unknown>,
+): Record<string, unknown> {
+  const sanitizeNode = (val: unknown): unknown => {
+    if (Array.isArray(val)) return val.map(sanitizeNode);
+    if (val === null || typeof val !== "object") return val;
+    const obj = val as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (UNTRUSTED_RAW_TEXT_KEYS.has(k)) {
+        out[k] = "[CONTAINED_IN_UNTRUSTED_BLOCK]";
+      } else {
+        out[k] = sanitizeNode(v);
+      }
+    }
+    return out;
+  };
+
+  return sanitizeNode(structured) as Record<string, unknown>;
+}
+
+function resolveErrorUntrustedSource(
+  err: unknown,
+  callContext: CallContext,
+  runtime: McpToolRuntime,
+): string | null {
+  if (
+    err instanceof PolicyGuardError &&
+    err.details !== undefined &&
+    typeof err.details.untrusted_source === "string" &&
+    err.details.untrusted_source.trim().length > 0
+  ) {
+    return err.details.untrusted_source;
+  }
+  const dbTraceSource = runtime.traceRepo.getTrace(callContext.trace_id)?.untrustedSource ?? null;
+  if (dbTraceSource !== null) {
+    return dbTraceSource;
+  }
+  return callContext.untrusted_source ?? null;
 }

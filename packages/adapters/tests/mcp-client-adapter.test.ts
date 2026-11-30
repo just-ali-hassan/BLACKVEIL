@@ -529,4 +529,57 @@ describe("McpClientAdapter with anti-rug-pull SHA-256 schema pinning", () => {
     });
     await expect(nullAdapter.discoverTools()).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
   });
+
+  it("aborts stdio MCP spawn immediately when AbortSignal is already aborted or aborts mid-spawn with 0 orphans", async () => {
+    const redactor = new SecretRedactionFilter();
+    const driver = new RustDriverRpcClient({ redactor, pingIntervalMs: 0 });
+    activeClients.push(driver);
+    await driver.start();
+    const secretResolver = new EnvAndStoreSecretResolver({ redactor, env: {} });
+    const pinStore = new InMemoryMcpSchemaPinStore();
+
+    // Pre-aborted signal fails fast without spawning
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("pre-aborted"));
+    const agent = makeMcpAgent("custom/abort-stdio-mcp", {
+      mcp_mode: "stdio",
+      command: process.execPath,
+      args: ["-e", "setInterval(() => {}, 1000);"],
+      timeout_ms: 15_000,
+    });
+    const adapter = new McpClientAdapter({
+      agent,
+      getDriverClient: () => driver,
+      secretResolver,
+      redactor,
+      pinStore,
+    });
+
+    const t0 = performance.now();
+    await expect(adapter.discoverTools({ signal: preAborted.signal })).rejects.toMatchObject({
+      code: "IDLE_TIMEOUT",
+    });
+    expect(performance.now() - t0).toBeLessThan(1500);
+
+    // Abort mid-spawn kills spawned job immediately
+    const midAc = new AbortController();
+    const origSpawn = driver.proc.spawn.bind(driver.proc);
+    const killedJobs: string[] = [];
+    const origKill = driver.proc.killJob.bind(driver.proc);
+    driver.proc.spawn = async (params) => {
+      const p = origSpawn(params);
+      midAc.abort();
+      return p;
+    };
+    driver.proc.killJob = async (params) => {
+      killedJobs.push(params.job_id);
+      return origKill(params);
+    };
+
+    await expect(adapter.discoverTools({ signal: midAc.signal })).rejects.toMatchObject({
+      code: "IDLE_TIMEOUT",
+    });
+    expect(killedJobs.length).toBeGreaterThanOrEqual(1);
+    await adapter.dispose();
+  });
 });

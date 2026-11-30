@@ -16,6 +16,10 @@
       "types": "./dist/approvals.d.ts",
       "import": "./dist/approvals.js"
     },
+    "./delegation": {
+      "types": "./dist/delegation.d.ts",
+      "import": "./dist/delegation.js"
+    },
     "./locks": {
       "types": "./dist/locks.d.ts",
       "import": "./dist/locks.js"
@@ -39,6 +43,10 @@
     "./sync": {
       "types": "./dist/sync.d.ts",
       "import": "./dist/sync.js"
+    },
+    "./worktrees": {
+      "types": "./dist/worktrees.d.ts",
+      "import": "./dist/worktrees.js"
     }
   },
   "scripts": {
