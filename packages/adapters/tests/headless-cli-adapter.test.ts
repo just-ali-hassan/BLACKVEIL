@@ -388,4 +388,54 @@ describe("HeadlessCliAdapter (live blackveil-driver.exe Job Object)", () => {
     expect(result.outputText).toContain("LEN=23");
     expect(fsSync.readdirSync(hardenedTmp)).toEqual([]);
   });
+
+  it("redacts secrets split across separate stdout/stderr pipe writes before emitting progress events", async () => {
+    const redactor = new SecretRedactionFilter();
+    const splitSecret = "cli_pipe_split_secret_xyz_445566";
+    redactor.registerSecret(splitSecret, "split-pipe");
+    const driver = new RustDriverRpcClient({ redactor, pingIntervalMs: 0 });
+    activeClients.push(driver);
+    await driver.start();
+
+    const secretResolver = new EnvAndStoreSecretResolver({ redactor, env: {} });
+    const splitScript = [
+      "process.stderr.write('err-head-' + 'cli_pipe_split_');",
+      "setTimeout(() => {",
+      "  process.stderr.write('secret_xyz_445566\\n');",
+      "  process.stdout.write('out-head-' + 'sk-ant-api03-');",
+      "  setTimeout(() => {",
+      "    process.stdout.write('1234567890abcdef123456\\n');",
+      "  }, 20);",
+      "}, 20);",
+    ].join("\n");
+
+    const agent = makeCliAgent("custom/split-pipe-cli", {
+      command: process.execPath,
+      args: ["-e", splitScript],
+      output_mode: "text",
+    });
+    const adapter = new HeadlessCliAdapter({
+      agent,
+      getDriverClient: () => driver,
+      secretResolver,
+      redactor,
+    });
+
+    const emitted: string[] = [];
+    const res = await adapter.invoke(
+      { prompt: "split" },
+      makeCallCtx("custom/split-pipe-cli"),
+      new AbortController().signal,
+      (evt) => {
+        if ("text" in evt) emitted.push(evt.text);
+      },
+    );
+
+    const allEmitted = emitted.join("");
+    expect(allEmitted).not.toContain(splitSecret);
+    expect(allEmitted).not.toContain("1234567890abcdef");
+    expect(allEmitted).toContain("[REDACTED:VAULT_SECRET]");
+    expect(allEmitted).toContain("[REDACTED:ANTHROPIC_KEY]");
+    expect(res.outputText).not.toContain("1234567890abcdef");
+  });
 });

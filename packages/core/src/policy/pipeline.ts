@@ -317,6 +317,7 @@ export class PolicyPipeline {
         rawTargets,
         workspace,
         effectivePreset,
+        parsedContext.effective_workspace_root,
       );
 
       // Stage 4: Hard/Custom Blacklist & Workspace Scope Check
@@ -450,6 +451,7 @@ export class PolicyPipeline {
             rawTargets,
             workspace,
             effectivePreset,
+            parsedContext.effective_workspace_root,
           );
           const postScope = this.runStage4BlacklistAndScope(
             descriptor,
@@ -784,6 +786,18 @@ export class PolicyPipeline {
     }
     const ctx = parsed.data;
 
+    if (
+      ctx.worktree_span_id !== undefined &&
+      ctx.worktree_span_id !== ctx.span_id &&
+      ctx.worktree_span_id !== ctx.parent_span_id
+    ) {
+      throw new PolicyGuardError(
+        "BLACKLIST_DENIED",
+        "CallContext worktree_span_id must match active span_id or parent_span_id",
+        { stage: 1 },
+      );
+    }
+
     // Loop / cycle guard (`A -> B -> A` exceeding `max_revisits`)
     const priorOccurrences = ctx.call_chain
       .slice(0, -1)
@@ -863,8 +877,10 @@ export class PolicyPipeline {
     targets: ExtractedTargets,
     workspace: WorkspaceRecord | null,
     trustPreset: TrustPreset,
+    effectiveWorkspaceRootOverride?: string,
   ): Promise<CanonicalizedStage3Result> {
     const workspaceRoot = workspace?.rootPath;
+    const effectiveResolutionRoot = effectiveWorkspaceRootOverride ?? workspaceRoot;
     const canonicalWorkspaceRoot =
       workspaceRoot !== undefined ? canonicalizeTargetPath(workspaceRoot) : undefined;
     const workspaceHash10 =
@@ -887,7 +903,7 @@ export class PolicyPipeline {
     for (const p of targets.paths ?? []) {
       const canonical = canonicalizeTargetPath(
         p.raw,
-        workspaceRoot !== undefined ? { workspaceRoot } : {},
+        effectiveResolutionRoot !== undefined ? { workspaceRoot: effectiveResolutionRoot } : {},
       );
       canonicalPaths.push(canonical);
       const shouldLock = p.acquireLock ?? descriptor.defaultLockMode !== undefined;
@@ -914,7 +930,7 @@ export class PolicyPipeline {
       for (const candidate of shell.pathCandidates) {
         const canonical = canonicalizeTargetPath(
           candidate,
-          workspaceRoot !== undefined ? { workspaceRoot } : {},
+          effectiveResolutionRoot !== undefined ? { workspaceRoot: effectiveResolutionRoot } : {},
         );
         canonicalPaths.push(canonical);
       }
@@ -942,7 +958,7 @@ export class PolicyPipeline {
     }
 
     return {
-      ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+      ...(effectiveResolutionRoot !== undefined ? { workspaceRoot: effectiveResolutionRoot } : {}),
       ...(canonicalWorkspaceRoot !== undefined ? { canonicalWorkspaceRoot } : {}),
       ...(workspaceHash10 !== undefined ? { workspaceHash10 } : {}),
       canonicalPaths,
@@ -960,13 +976,14 @@ export class PolicyPipeline {
     policy: EffectivePolicy,
     daemonState: PolicyDaemonState,
   ): { isOutsideWorkspace: boolean } {
+    const worktreeAuthSpanId = ctx.worktree_span_id ?? ctx.span_id;
     const pathCtx: PathBlacklistContext = {
       operation: descriptor.operation,
       ...(daemonState.blackveilHome !== undefined
         ? { blackveilHome: daemonState.blackveilHome }
         : {}),
       ...(daemonState.homeDir !== undefined ? { homeDir: daemonState.homeDir } : {}),
-      spanId: ctx.span_id,
+      spanId: worktreeAuthSpanId,
       ...(stage3.workspaceHash10 !== undefined ? { workspaceHash10: stage3.workspaceHash10 } : {}),
     };
 
@@ -983,7 +1000,7 @@ export class PolicyPipeline {
     let authorizedWorktreeRoot: CanonicalPathResult | null = null;
     if (daemonState.blackveilHome && stage3.workspaceHash10) {
       try {
-        const spanShort = deriveShortId(ctx.span_id);
+        const spanShort = deriveShortId(worktreeAuthSpanId);
         authorizedWorktreeRoot = canonicalizeTargetPath(
           `${daemonState.blackveilHome}/worktrees/${stage3.workspaceHash10}/${spanShort}`,
         );

@@ -133,11 +133,16 @@ function buildContextHeaders(
 
   if (options.client && options.client.trim().length > 0) {
     headers["X-Blackveil-Client-Id"] = options.client.trim();
+  } else if (env.BLACKVEIL_CLIENT_ID && env.BLACKVEIL_CLIENT_ID.trim().length > 0) {
+    headers["X-Blackveil-Client-Id"] = env.BLACKVEIL_CLIENT_ID.trim();
   }
 
   const workspaceCwd = options.workspace ?? env.BLACKVEIL_WORKSPACE ?? process.cwd();
   if (workspaceCwd.trim().length > 0) {
     headers["X-Blackveil-Cwd"] = workspaceCwd.trim();
+  }
+  if (env.BLACKVEIL_WORKSPACE_ID && env.BLACKVEIL_WORKSPACE_ID.trim().length > 0) {
+    headers["X-Blackveil-Workspace-Id"] = env.BLACKVEIL_WORKSPACE_ID.trim();
   }
 
   if (env.BLACKVEIL_TRACE_ID && env.BLACKVEIL_TRACE_ID.trim().length > 0) {

@@ -8,6 +8,7 @@ import {
   PolicyGuardError,
   type SecretRedactionFilter,
   type SecretResolver,
+  StreamingRedactorBuffer,
   wrapUntrustedData,
 } from "@blackveil/core";
 import type { CallContext, MergedAgentEntry, OpenAiHttpAgentConfig } from "@blackveil/shared";
@@ -470,6 +471,7 @@ export class OpenAiHttpAdapter implements AgentAdapter {
     if (!response.body) return { usage: null };
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf8");
+    const streamRedactor = new StreamingRedactorBuffer(this.redactor);
     let buffer = "";
     let totalBytes = 0;
     let latestUsage: AgentUsageMetrics | null = null;
@@ -490,10 +492,13 @@ export class OpenAiHttpAdapter implements AgentAdapter {
         const parsed = JSON.parse(payload) as Record<string, unknown>;
         const deltaText = this.extractSseDelta(parsed);
         if (deltaText.length > 0) {
-          emit({
-            type: "assistant_delta",
-            text: this.redactor.redactText(deltaText).text,
-          });
+          const safeChunk = streamRedactor.push(deltaText);
+          if (safeChunk.length > 0) {
+            emit({
+              type: "assistant_delta",
+              text: safeChunk,
+            });
+          }
         }
 
         const usageObj =
@@ -546,6 +551,11 @@ export class OpenAiHttpAdapter implements AgentAdapter {
     buffer += decoder.decode();
     if (buffer.trim().length > 0) {
       handleSseBlock(buffer);
+    }
+
+    const remainingTail = streamRedactor.flush();
+    if (remainingTail.length > 0) {
+      emit({ type: "assistant_delta", text: remainingTail });
     }
 
     return { usage: latestUsage };

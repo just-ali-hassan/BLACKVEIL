@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import {
   createAgentAdapter,
+  type DelegationSigPayloadInput,
   type DriverCapabilitiesResult,
   type DriverClientStatus,
   type KillTriggeredNotification,
@@ -20,19 +21,27 @@ import {
   ContextSyncer,
   canonicalizeTargetPath,
   DatabaseAdapter,
+  DelegationControllerRegistry,
   type EffectivePolicy,
   EnvAndStoreSecretResolver,
   FileLockManager,
   isPathWithinRoot,
   MemoryRepository,
+  PolicyGuardError,
   PolicyPipeline,
   PruningScheduler,
   SecretRedactionFilter,
   SnapshotManager,
   type SnapshotRecord,
+  TraceRepository,
   toAgentHealthResultDto,
   toMcpToolPinDto,
+  toSpanDetailDto,
+  toSpanSummaryDto,
+  toTraceSummaryDto,
+  toWorktreeDto,
   WorkspaceRepository,
+  WorktreeManager,
 } from "@blackveil/core";
 import {
   AgentPatchBodySchema,
@@ -49,6 +58,11 @@ import {
   SnapshotPinBodySchema,
   SnapshotRollbackBodySchema,
   SnapshotsQuerySchema,
+  SpanIdSchema,
+  TraceIdSchema,
+  TracesQuerySchema,
+  WorktreeIdSchema,
+  WorktreesQuerySchema,
 } from "@blackveil/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import YAML from "yaml";
@@ -73,11 +87,7 @@ import {
   writeDaemonDiscoveryFile,
 } from "./lock.js";
 import { DaemonLogger, type LogLevel, resolveLogLevel } from "./logging/logger.js";
-import {
-  BlackveilMcpServer,
-  type DelegationSigPayload,
-  signDelegationCallSig,
-} from "./mcp/server.js";
+import { BlackveilMcpServer, signDelegationCallSigWithMeta } from "./mcp/server.js";
 import { hardenOwnerOnlyAcl } from "./security/acl.js";
 
 const BODY_LIMIT_BYTES = 1024 * 1024; // 1 MB
@@ -200,6 +210,9 @@ export class BlackveilDaemon {
   readonly fileLockManager: FileLockManager;
   readonly snapshotManager: SnapshotManager;
   readonly approvalManager: ApprovalManager;
+  readonly traceRepo: TraceRepository;
+  readonly worktreeManager: WorktreeManager;
+  readonly delegationControllers: DelegationControllerRegistry;
   readonly authService: LoopbackAuthService;
   readonly toastBridge: ApprovalToastBridge;
   readonly policyPipeline: PolicyPipeline;
@@ -242,6 +255,9 @@ export class BlackveilDaemon {
     fileLockManager: FileLockManager;
     snapshotManager: SnapshotManager;
     approvalManager: ApprovalManager;
+    traceRepo: TraceRepository;
+    worktreeManager: WorktreeManager;
+    delegationControllers: DelegationControllerRegistry;
     authService: LoopbackAuthService;
     toastBridge: ApprovalToastBridge;
     syncer: ContextSyncer;
@@ -273,6 +289,9 @@ export class BlackveilDaemon {
     this.fileLockManager = params.fileLockManager;
     this.snapshotManager = params.snapshotManager;
     this.approvalManager = params.approvalManager;
+    this.traceRepo = params.traceRepo;
+    this.worktreeManager = params.worktreeManager;
+    this.delegationControllers = params.delegationControllers;
     this.authService = params.authService;
     this.toastBridge = params.toastBridge;
     this.syncer = params.syncer;
@@ -421,6 +440,10 @@ export class BlackveilDaemon {
       snapshotManager: params.snapshotManager,
       approvalManager: params.approvalManager,
       policyPipeline: this.policyPipeline,
+      agentRegistry: this.agentRegistry,
+      traceRepo: params.traceRepo,
+      worktreeManager: params.worktreeManager,
+      delegationControllers: params.delegationControllers,
       syncer: params.syncer,
       redactor: params.redactor,
       logger: params.logger,
@@ -428,6 +451,8 @@ export class BlackveilDaemon {
       getDriverClient: () => this.driverClient,
       getEffectivePolicy: () => this.effectivePolicy,
       getLocalOnly: () => this.localOnly,
+      getDaemonMode: () => this.daemonMode,
+      getConfig: () => this.config,
       getAgents: () => this.agentRegistry.getRawYaml(),
     });
   }
@@ -435,8 +460,25 @@ export class BlackveilDaemon {
   /**
    * Issues an ephemeral HMAC-SHA256 `BLACKVEIL_CALL_SIG` for daemon-authorized child delegations.
    */
-  signDelegationHeaders(payload: DelegationSigPayload): string {
-    return signDelegationCallSig(this.callSigKey, payload);
+  signDelegationHeaders(payload: DelegationSigPayloadInput): string {
+    const defaults = this.agentRegistry.getDefaults();
+    const signed = signDelegationCallSigWithMeta(this.callSigKey, {
+      traceId: payload.traceId,
+      parentSpanId: payload.spanId,
+      depth: payload.depth,
+      parentAgent: payload.parentAgent,
+      clientId: payload.clientId,
+      callChain: payload.callChain ?? [payload.parentAgent],
+      remainingTokens: payload.remainingTokens ?? defaults.max_trace_tokens,
+      remainingUsd: payload.remainingUsd ?? defaults.max_trace_usd,
+      untrustedSource: payload.untrustedSource ?? null,
+      workspaceId: payload.workspaceId ?? null,
+      ...(payload.scopePaths !== undefined ? { scopePaths: payload.scopePaths } : {}),
+      ...(payload.worktreePath !== undefined ? { worktreePath: payload.worktreePath } : {}),
+      ...(payload.ttlMs !== undefined ? { ttlMs: payload.ttlMs } : {}),
+    });
+    this.delegationControllers.attachNonce(payload.spanId, signed.nonce, signed.expMs);
+    return signed.token;
   }
 
   get port(): number {
@@ -525,6 +567,19 @@ export class BlackveilDaemon {
         onApprovalResolved: (approval) => toastBridgeRef?.dismissApprovalToast(approval.approvalId),
       });
 
+      const traceRepo = new TraceRepository(db);
+      const worktreeManager = new WorktreeManager(db, {
+        worktreesDir: bootstrap.paths.worktreesDir,
+        workspaceRepo,
+        actionLogRepo,
+      });
+      const delegationControllers = new DelegationControllerRegistry();
+      await worktreeManager.sweepOrphanedWorktrees().catch((err) => {
+        logger?.warn("worktrees.sweep", "Startup worktree sweep encountered a warning", {
+          error_message: err instanceof Error ? err.message : String(err),
+        });
+      });
+
       syncer = new ContextSyncer(db, workspaceRepo);
       pruner = new PruningScheduler(db, memoryRepo, {
         onSnapshotPruned: (pruned) => {
@@ -589,6 +644,9 @@ export class BlackveilDaemon {
         fileLockManager,
         snapshotManager,
         approvalManager,
+        traceRepo,
+        worktreeManager,
+        delegationControllers,
         authService,
         toastBridge,
         syncer,
@@ -803,50 +861,48 @@ export class BlackveilDaemon {
       terminatedJobs: notif.terminated_jobs,
       chord: notif.chord,
     });
+    await this.worktreeManager.reconcileActiveWorktrees().catch(() => {});
   }
 
   private latchPanicHalt(params: {
     source: "api" | "hotkey";
     terminatedJobs: number;
     chord?: string;
+    now?: number;
+    alreadyLatched?: { revokedApprovals: number; releasedLocks: number };
   }): PanicReceipt {
-    const now = Date.now();
-    const revokedApprovalsList = this.approvalManager.revokeAllPending("PANIC_HALT_ACTIVE", now);
-
-    const dbCleanup = this.db.transaction(() => {
-      this.db.raw
-        .prepare(
-          "UPDATE traces SET status = 'halted_kill', ended_at = COALESCE(ended_at, ?) WHERE status = 'running'",
-        )
-        .run(now);
-      this.db.raw
-        .prepare(
-          "UPDATE spans SET status = 'halted_kill', ended_at = COALESCE(ended_at, ?) WHERE status IN ('running', 'waiting_approval')",
-        )
-        .run(now);
-      const locksRes = this.db.raw.prepare("DELETE FROM file_locks").run();
-      const dirtyRow = this.db.raw
-        .prepare<[], { cnt: number }>(
-          "SELECT COUNT(*) AS cnt FROM worktrees WHERE status = 'retained_dirty'",
-        )
-        .get();
-
-      return {
-        revokedApprovals: revokedApprovalsList.length,
-        releasedLocks: locksRes.changes,
-        retainedDirtyWorktrees: dirtyRow?.cnt ?? 0,
-      };
-    });
-
+    const now = params.now ?? Date.now();
     this.daemonMode = "panic_halt";
+
+    let revokedApprovals = params.alreadyLatched?.revokedApprovals ?? 0;
+    let releasedLocks = params.alreadyLatched?.releasedLocks ?? 0;
+
+    if (!params.alreadyLatched) {
+      this.delegationControllers.abortAll(
+        new PolicyGuardError("PANIC_HALT_ACTIVE", `Emergency panic halt (${params.source})`),
+      );
+      const revokedApprovalsList = this.approvalManager.revokeAllPending("PANIC_HALT_ACTIVE", now);
+      this.traceRepo.markPanicKilled(now);
+      const locksRes = this.db.transaction(() =>
+        this.db.raw.prepare("DELETE FROM file_locks").run(),
+      );
+      revokedApprovals = revokedApprovalsList.length;
+      releasedLocks = locksRes.changes;
+    }
+
+    const dirtyRow = this.db.raw
+      .prepare<[], { cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM worktrees WHERE status = 'retained_dirty'",
+      )
+      .get();
 
     const receipt: PanicReceipt = {
       ts: new Date(now).toISOString(),
       source: params.source,
       terminated_jobs: params.terminatedJobs,
-      revoked_approvals: dbCleanup.revokedApprovals,
-      released_locks: dbCleanup.releasedLocks,
-      retained_dirty_worktrees: dbCleanup.retainedDirtyWorktrees,
+      revoked_approvals: revokedApprovals,
+      released_locks: releasedLocks,
+      retained_dirty_worktrees: dirtyRow?.cnt ?? 0,
       ...(params.chord !== undefined ? { chord: params.chord } : {}),
     };
     this.lastPanicReceipt = receipt;
@@ -978,6 +1034,19 @@ export class BlackveilDaemon {
         });
       }
 
+      // Latch panic_halt, abort controllers, revoke pending approvals, and mark DB killed
+      // synchronously BEFORE any async driver/worktree teardown so zero new calls pass Stage 1.
+      const now = Date.now();
+      this.daemonMode = "panic_halt";
+      this.delegationControllers.abortAll(
+        new PolicyGuardError("PANIC_HALT_ACTIVE", "Emergency panic halt (api)"),
+      );
+      const revokedApprovalsList = this.approvalManager.revokeAllPending("PANIC_HALT_ACTIVE", now);
+      this.traceRepo.markPanicKilled(now);
+      const locksRes = this.db.transaction(() =>
+        this.db.raw.prepare("DELETE FROM file_locks").run(),
+      );
+
       let terminatedJobs = 0;
       if (this.driverClient && this.driverClient.currentStatus === "ready") {
         const killRes = await this.driverClient.proc.killAll({ reason: "api_panic_kill" });
@@ -985,9 +1054,16 @@ export class BlackveilDaemon {
         await this.driverClient.input.resetModifiers().catch(() => {});
       }
 
+      await this.worktreeManager.reconcileActiveWorktrees().catch(() => {});
+
       const receipt = this.latchPanicHalt({
         source: "api",
         terminatedJobs,
+        now,
+        alreadyLatched: {
+          revokedApprovals: revokedApprovalsList.length,
+          releasedLocks: locksRes.changes,
+        },
       });
 
       return buildSuccessEnvelope(request, {
@@ -1540,6 +1616,162 @@ export class BlackveilDaemon {
         await adapter.dispose().catch(() => {});
       }
     });
+
+    // 12. Call-Tree Traces, Spans & Scoped Worktrees (Phase 3B)
+    this.app.get("/api/v1/traces", async (request) => {
+      const queryParse = TracesQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid traces query: ${queryParse.error.message}`,
+        );
+      }
+
+      const result = this.traceRepo.listTraces({
+        ...(queryParse.data.workspace_id !== undefined
+          ? { workspaceId: queryParse.data.workspace_id }
+          : {}),
+        ...(queryParse.data.status !== undefined ? { status: queryParse.data.status } : {}),
+        ...(queryParse.data.since !== undefined ? { since: queryParse.data.since } : {}),
+        ...(queryParse.data.until !== undefined ? { until: queryParse.data.until } : {}),
+        ...(queryParse.data.cursor !== undefined ? { cursor: queryParse.data.cursor } : {}),
+        limit: queryParse.data.limit,
+      });
+
+      const traces = result.items.map(toTraceSummaryDto);
+      return buildSuccessEnvelope(
+        request,
+        {
+          traces,
+          count: traces.length,
+        },
+        { hasMore: result.hasMore, nextCursor: result.nextCursor },
+      );
+    });
+
+    this.app.get("/api/v1/traces/:id", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = TraceIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid trace ID format: ${id}`);
+      }
+      const tree = this.traceRepo.getTraceWithSpans(idParse.data);
+      if (!tree) {
+        throw new HttpApiError("NOT_FOUND", `Trace not found: ${idParse.data}`);
+      }
+      return buildSuccessEnvelope(request, {
+        trace: toTraceSummaryDto(tree.trace),
+        spans: tree.spans.map(toSpanSummaryDto),
+      });
+    });
+
+    this.app.post("/api/v1/traces/:id/cancel", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = TraceIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid trace ID format: ${id}`);
+      }
+      const traceId = idParse.data;
+      const existing = this.traceRepo.getTrace(traceId);
+      if (!existing) {
+        throw new HttpApiError("NOT_FOUND", `Trace not found: ${traceId}`);
+      }
+
+      const abortedControllers = this.delegationControllers.abortTrace(
+        traceId,
+        new PolicyGuardError("IDLE_TIMEOUT", `Trace '${traceId}' cancelled by operator`),
+      );
+      const cancelResult = this.traceRepo.cancelTrace(traceId);
+      await this.worktreeManager.reconcileActiveWorktrees(traceId).catch(() => {});
+
+      const updatedTrace = cancelResult.trace ?? existing;
+      this.logger.auditSecurity({
+        eventType: "TRACE_CANCELLED",
+        actor: request.bvContext.authMode === "session" ? "web:traces" : "cli:traces",
+        status: "cancelled",
+        level: "info",
+        component: "delegation.traces",
+        requestId: request.bvContext.requestId,
+        workspaceId: updatedTrace.workspaceId,
+        summary: `Cancelled trace ${traceId} (aborted=${abortedControllers}, spans=${cancelResult.cancelledSpans})`,
+        meta: {
+          trace_id: traceId,
+          aborted_controllers: abortedControllers,
+          cancelled_spans: cancelResult.cancelledSpans,
+        },
+      });
+
+      return buildSuccessEnvelope(request, {
+        trace: toTraceSummaryDto(updatedTrace),
+        cancelled_spans: cancelResult.cancelledSpans,
+        aborted_controllers: abortedControllers,
+      });
+    });
+
+    this.app.get("/api/v1/spans/:id", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = SpanIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid span ID format: ${id}`);
+      }
+      const span = this.traceRepo.getSpan(idParse.data);
+      if (!span) {
+        throw new HttpApiError("NOT_FOUND", `Span not found: ${idParse.data}`);
+      }
+      return buildSuccessEnvelope(request, toSpanDetailDto(span));
+    });
+
+    this.app.get("/api/v1/worktrees", async (request) => {
+      const queryParse = WorktreesQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid worktrees query: ${queryParse.error.message}`,
+        );
+      }
+      const items = this.worktreeManager.listWorktrees({
+        ...(queryParse.data.workspace_id !== undefined
+          ? { workspaceId: queryParse.data.workspace_id }
+          : {}),
+        ...(queryParse.data.status !== undefined ? { status: queryParse.data.status } : {}),
+      });
+      const worktrees = items.map(toWorktreeDto);
+      return buildSuccessEnvelope(request, {
+        worktrees,
+        count: worktrees.length,
+      });
+    });
+
+    this.app.get("/api/v1/worktrees/:id/diff", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = WorktreeIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid worktree ID format: ${id}`);
+      }
+      const diff = await this.worktreeManager.captureDiffSummary(idParse.data);
+      return buildSuccessEnvelope(request, {
+        worktree_id: diff.worktreeId,
+        branch_name: diff.branchName,
+        base_head: diff.baseHead,
+        is_dirty: diff.isDirty,
+        commits_ahead: diff.commitsAhead,
+        changed_files: diff.changedFiles,
+        status_porcelain: diff.statusPorcelain,
+        diff_text: diff.diffText,
+        truncated: diff.truncated,
+      });
+    });
+
+    this.app.post("/api/v1/worktrees/:id/discard", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = WorktreeIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid worktree ID format: ${id}`);
+      }
+      const actor = request.bvContext.authMode === "session" ? "web:worktrees" : "cli:worktrees";
+      const updated = await this.worktreeManager.discardWorktree(idParse.data, actor);
+      return buildSuccessEnvelope(request, toWorktreeDto(updated));
+    });
   }
 
   /**
@@ -1565,6 +1797,9 @@ export class BlackveilDaemon {
     if (this.stopped) return;
     this.stopped = true;
 
+    this.delegationControllers.abortAll(
+      new PolicyGuardError("IDLE_TIMEOUT", "Daemon shutting down"),
+    );
     this.approvalManager.dispose();
     this.mcpServer.dispose();
     this.authService.dispose();

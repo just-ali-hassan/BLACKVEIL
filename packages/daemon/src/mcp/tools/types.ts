@@ -1,18 +1,24 @@
 import type { RustDriverRpcClient } from "@blackveil/adapters";
 import type {
   ActionLogRepository,
+  AgentRegistry,
   ApprovalManager,
   ContextSyncer,
+  DelegationControllerRegistry,
   ExecutorContext,
   FileLockManager,
   MemoryRepository,
   PolicyPipeline,
   PolicyToolDescriptor,
   SecretRedactionFilter,
+  SignCallContextInput,
   SnapshotManager,
+  TraceRepository,
   WorkspaceRepository,
+  WorktreeManager,
 } from "@blackveil/core";
-import type { CallContext, z } from "@blackveil/shared";
+import type { CallContext, ConfigYaml, z } from "@blackveil/shared";
+import type { DaemonMode } from "../../daemon.js";
 
 export const MCP_PROFILES = ["bridge", "coding", "operator", "full"] as const;
 export type McpProfile = (typeof MCP_PROFILES)[number];
@@ -40,6 +46,14 @@ export interface McpToolRuntime {
   readonly policyPipeline: PolicyPipeline;
   readonly syncer: ContextSyncer;
   readonly redactor: SecretRedactionFilter;
+  readonly agentRegistry: AgentRegistry;
+  readonly traceRepo: TraceRepository;
+  readonly worktreeManager: WorktreeManager;
+  readonly delegationControllers: DelegationControllerRegistry;
+  readonly signDelegationCallSig: (payload: SignCallContextInput) => string;
+  readonly getLocalOnly: () => boolean;
+  readonly getDaemonMode: () => DaemonMode;
+  readonly getConfig: () => ConfigYaml;
   readonly getDriverClient: () => RustDriverRpcClient | null;
   readonly onProgress?: (event: McpToolProgressEvent) => void;
 }

@@ -347,6 +347,9 @@ describe("Phase 2C Streamable HTTP /mcp Protocol, Perimeter, Profiles & Sessions
       "memory_store",
       "memory_get",
       "memory_delete",
+      "blackveil_delegate_task",
+      "blackveil_agents_list",
+      "blackveil_trace_status",
       "snapshot_list",
     ]);
 

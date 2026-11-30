@@ -1,33 +1,41 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { RustDriverRpcClient } from "@blackveil/adapters";
 import {
   type ActionLogRepository,
+  type AgentRegistry,
   type ApprovalManager,
   type ContextSyncer,
   canonicalizeTargetPath,
   type DatabaseAdapter,
+  type DelegationControllerRegistry,
   type EffectivePolicy,
   type FileLockManager,
+  InvalidCallSigError,
   isPathWithinRoot,
   type MemoryRepository,
   type PolicyPipeline,
   type SecretRedactionFilter,
+  type SignCallContextInput,
   type SnapshotManager,
   type SpanFinalizeReceipt,
+  signCallContext,
+  signCallContextWithMeta,
+  type TraceRepository,
+  type VerifiedCallContext,
+  verifyCallContext,
   type WorkspaceRepository,
+  type WorktreeManager,
 } from "@blackveil/core";
 import {
   BLACKVEIL_API_VERSION,
   type CallContext,
-  deriveShortId,
+  type ConfigYaml,
   generateId,
-  SpanIdSchema,
-  TraceIdSchema,
-  WorkspaceIdSchema,
   z,
 } from "@blackveil/shared";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AgentsYaml } from "../config/schemas.js";
+import type { DaemonMode } from "../daemon.js";
 import type { DaemonLogger } from "../logging/logger.js";
 import {
   getMcpPrompt,
@@ -68,6 +76,10 @@ export interface McpServerDeps {
   readonly snapshotManager: SnapshotManager;
   readonly approvalManager: ApprovalManager;
   readonly policyPipeline: PolicyPipeline;
+  readonly agentRegistry: AgentRegistry;
+  readonly traceRepo: TraceRepository;
+  readonly worktreeManager: WorktreeManager;
+  readonly delegationControllers: DelegationControllerRegistry;
   readonly syncer: ContextSyncer;
   readonly redactor: SecretRedactionFilter;
   readonly logger: DaemonLogger;
@@ -75,37 +87,15 @@ export interface McpServerDeps {
   readonly getDriverClient: () => RustDriverRpcClient | null;
   readonly getEffectivePolicy: () => EffectivePolicy;
   readonly getLocalOnly: () => boolean;
+  readonly getDaemonMode: () => DaemonMode;
+  readonly getConfig: () => ConfigYaml;
   readonly getAgents: () => AgentsYaml;
 }
 
-export class InvalidCallSigError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "InvalidCallSigError";
-  }
-}
-
-export interface DelegationSigPayload {
-  readonly traceId: string;
-  readonly spanId: string;
-  readonly depth: number;
-  readonly parentAgent: string;
-  readonly clientId: string;
-}
-
-export function signDelegationCallSig(key: Buffer, payload: DelegationSigPayload): string {
-  const canonical = `${payload.traceId}|${payload.spanId}|${payload.depth}|${payload.parentAgent}|${payload.clientId}`;
-  return createHmac("sha256", key).update(canonical, "utf8").digest("base64url");
-}
-
-interface VerifiedDelegationContext {
-  readonly traceId: string;
-  readonly parentSpanId: string;
-  readonly depth: number;
-  readonly parentAgent: string;
-  readonly clientId: string;
-  readonly untrustedSource: string | null;
-}
+export type { SignCallContextInput as DelegationSigPayload };
+export { InvalidCallSigError };
+export const signDelegationCallSig = signCallContext;
+export const signDelegationCallSigWithMeta = signCallContextWithMeta;
 
 interface JsonRpcResponse {
   jsonrpc: "2.0";
@@ -192,88 +182,31 @@ export class BlackveilMcpServer {
     };
   }
 
-  private verifyDelegationHeadersIfPresent(
-    request: FastifyRequest,
-  ): VerifiedDelegationContext | null {
+  private verifyDelegationHeadersIfPresent(request: FastifyRequest): VerifiedCallContext | null {
     const rawSig = headerString(request.headers["x-blackveil-call-sig"]);
     if (rawSig === undefined) {
       // Without BLACKVEIL_CALL_SIG, ignore all caller-supplied X-Blackveil-* delegation/identity headers.
       return null;
     }
 
-    const traceId = headerString(request.headers["x-blackveil-trace-id"])?.trim() ?? "";
-    const parentSpanId = headerString(request.headers["x-blackveil-span-id"])?.trim() ?? "";
-    const rawDepth = headerString(request.headers["x-blackveil-depth"])?.trim() ?? "";
-    const parentAgent = headerString(request.headers["x-blackveil-parent-agent"])?.trim() ?? "";
-    const explicitClient = headerString(request.headers["x-blackveil-client-id"])?.trim() ?? "";
+    const traceIdHeader = headerString(request.headers["x-blackveil-trace-id"]);
+    const spanIdHeader = headerString(request.headers["x-blackveil-span-id"]);
+    const depthHeader = headerString(request.headers["x-blackveil-depth"]);
+    const parentAgentHeader = headerString(request.headers["x-blackveil-parent-agent"]);
+    const clientIdHeader = headerString(request.headers["x-blackveil-client-id"]);
 
-    if (
-      !TraceIdSchema.safeParse(traceId).success ||
-      !SpanIdSchema.safeParse(parentSpanId).success ||
-      parentAgent.length === 0 ||
-      explicitClient.length === 0
-    ) {
-      throw new InvalidCallSigError("BLACKVEIL_CALL_SIG missing required delegation headers");
-    }
-
-    const claimedParentDepth = Number.parseInt(rawDepth, 10);
-    if (!Number.isInteger(claimedParentDepth) || claimedParentDepth < 0 || claimedParentDepth > 5) {
-      throw new InvalidCallSigError("BLACKVEIL_CALL_SIG invalid depth header");
-    }
-
-    const expectedSig = signDelegationCallSig(this.callSigKey, {
-      traceId,
-      spanId: parentSpanId,
-      depth: claimedParentDepth,
-      parentAgent,
-      clientId: explicitClient,
+    return verifyCallContext(this.callSigKey, rawSig, {
+      claimedHeaders: {
+        ...(traceIdHeader !== undefined ? { traceId: traceIdHeader } : {}),
+        ...(spanIdHeader !== undefined ? { parentSpanId: spanIdHeader } : {}),
+        ...(depthHeader !== undefined ? { depth: depthHeader } : {}),
+        ...(parentAgentHeader !== undefined ? { parentAgent: parentAgentHeader } : {}),
+        ...(clientIdHeader !== undefined ? { clientId: clientIdHeader } : {}),
+      },
+      activeSpanLookup: (spanId) => this.deps.traceRepo.lookupActiveSpanForCallSig(spanId),
+      isNonceRevoked: (nonce) => this.deps.delegationControllers.isNonceRevoked(nonce),
+      normalizeClientId: (raw) => normalizeMcpClientId(raw),
     });
-
-    const actualBuf = Buffer.from(rawSig.trim(), "utf8");
-    const expectedBuf = Buffer.from(expectedSig, "utf8");
-    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-      throw new InvalidCallSigError("Invalid BLACKVEIL_CALL_SIG signature");
-    }
-
-    // Verify active parent span and compute child depth + inherited taint server-side.
-    const parentRow = this.deps.db.raw
-      .prepare<
-        [string],
-        {
-          trace_id: string;
-          depth: number;
-          agent_id: string;
-          status: string;
-          untrusted_source: string | null;
-        }
-      >(
-        "SELECT trace_id, depth, agent_id, status, untrusted_source FROM spans WHERE span_id = ? LIMIT 1",
-      )
-      .get(parentSpanId);
-
-    if (
-      !parentRow ||
-      parentRow.trace_id !== traceId ||
-      parentRow.status !== "running" ||
-      parentRow.depth !== claimedParentDepth ||
-      parentRow.agent_id !== parentAgent
-    ) {
-      throw new InvalidCallSigError("BLACKVEIL_CALL_SIG parent span is not active or mismatched");
-    }
-
-    const childDepth = parentRow.depth + 1;
-    if (childDepth > 5) {
-      throw new InvalidCallSigError(`Delegation depth ${childDepth} exceeds max ceiling 5`);
-    }
-
-    return {
-      traceId,
-      parentSpanId,
-      depth: childDepth,
-      parentAgent,
-      clientId: normalizeMcpClientId(explicitClient),
-      untrustedSource: parentRow.untrusted_source,
-    };
   }
 
   registerRoutes(app: FastifyInstance): void {
@@ -327,19 +260,17 @@ export class BlackveilMcpServer {
   private resolveWorkspaceId(params: {
     request: FastifyRequest;
     session: McpSession | null;
-    verifiedDelegation?: VerifiedDelegationContext | null;
+    verifiedDelegation?: VerifiedCallContext | null;
     allowPathInference?: boolean;
   }): string | null {
-    if (params.session !== null) {
-      // Active sessions keep their server-bound workspace_id (never silently elevate unbound sessions via target paths).
-      return params.session.workspaceId;
+    if (params.verifiedDelegation) {
+      // Strictly enforce the signed workspace_id (even when null); never trust unsigned headers.
+      return params.verifiedDelegation.workspaceId;
     }
 
-    if (params.verifiedDelegation) {
-      const headerWs = headerString(params.request.headers["x-blackveil-workspace-id"]);
-      if (headerWs && WorkspaceIdSchema.safeParse(headerWs).success) {
-        return headerWs;
-      }
+    if (params.session !== null) {
+      // Active sessions keep their server-bound workspace_id (never silently elevate unbound sessions via target paths/headers).
+      return params.session.workspaceId;
     }
 
     if (params.allowPathInference) {
@@ -357,23 +288,44 @@ export class BlackveilMcpServer {
 
   private buildCallContext(params: {
     session: McpSession;
-    verifiedDelegation: VerifiedDelegationContext | null;
+    verifiedDelegation: VerifiedCallContext | null;
     workspaceId: string | null;
   }): CallContext {
     const delegation = params.verifiedDelegation;
+    const isDelegated = delegation !== null || params.session.delegated;
     const traceId = delegation ? delegation.traceId : params.session.traceId;
-    const parentSpanId = delegation ? delegation.parentSpanId : null;
+    const parentSpanId = delegation
+      ? delegation.parentSpanId
+      : params.session.delegated
+        ? params.session.parentSpanId
+        : null;
     const spanId = generateId("spn");
-    const depth = delegation ? delegation.depth : 0;
+    const depth = delegation
+      ? delegation.depth
+      : params.session.delegated
+        ? params.session.delegatedDepth
+        : 0;
     const agentId = delegation ? delegation.clientId : params.session.clientId;
-    const callChain =
-      delegation && delegation.parentAgent !== agentId
-        ? [delegation.parentAgent, agentId]
+    const callChain = delegation
+      ? [...delegation.callChain]
+      : params.session.delegated
+        ? [...params.session.callChain]
         : [agentId];
 
-    // Monotonic taint inheritance from session AND verified parent delegation span.
+    // Monotonic taint inheritance from session, verified parent delegation span, AND DB trace row.
+    const dbTraceUntrusted = this.deps.traceRepo.getTrace(traceId)?.untrustedSource ?? null;
+    if (dbTraceUntrusted !== null && params.session.untrustedSource === null) {
+      params.session.untrustedSource = dbTraceUntrusted;
+    }
     const inheritedUntrustedSource =
-      params.session.untrustedSource ?? delegation?.untrustedSource ?? null;
+      params.session.untrustedSource ?? delegation?.untrustedSource ?? dbTraceUntrusted ?? null;
+
+    const remainingTokens = delegation
+      ? Math.min(params.session.remainingTokens, delegation.remainingTokens)
+      : params.session.remainingTokens;
+    const remainingUsd = delegation
+      ? Math.min(params.session.remainingUsd, delegation.remainingUsd)
+      : params.session.remainingUsd;
 
     const workspace =
       workspaceIdOrNull(params.workspaceId) !== null
@@ -381,6 +333,18 @@ export class BlackveilMcpServer {
         : null;
     const defaults = this.deps.getAgents().defaults;
     const trustPreset = workspace?.trustPreset ?? this.deps.getEffectivePolicy().defaultTrustPreset;
+
+    const activeWorktreePath =
+      delegation?.worktreePath ?? (isDelegated ? params.session.worktreePath : null);
+    const activeDelegatedSpanId =
+      delegation?.parentSpanId ?? (isDelegated ? params.session.delegatedSpanId : null);
+    const activeScopePaths = delegation?.scopePaths
+      ? [...delegation.scopePaths]
+      : isDelegated && params.session.scopePaths !== undefined
+        ? [...params.session.scopePaths]
+        : activeWorktreePath !== null
+          ? [activeWorktreePath]
+          : undefined;
 
     return {
       trace_id: traceId,
@@ -393,11 +357,18 @@ export class BlackveilMcpServer {
       max_revisits: defaults.max_revisits,
       max_concurrent_children: defaults.max_concurrent_children,
       active_children_count: 0,
-      remaining_tokens: params.session.remainingTokens,
-      remaining_usd: params.session.remainingUsd,
+      remaining_tokens: remainingTokens,
+      remaining_usd: remainingUsd,
       untrusted_source: inheritedUntrustedSource,
       workspace_id: params.workspaceId,
       trust_preset: trustPreset,
+      ...(activeScopePaths !== undefined ? { scope_paths: activeScopePaths } : {}),
+      ...(activeWorktreePath !== null && activeDelegatedSpanId !== null
+        ? {
+            worktree_span_id: activeDelegatedSpanId,
+            effective_workspace_root: activeWorktreePath,
+          }
+        : {}),
       trace_grants: [],
     };
   }
@@ -411,50 +382,24 @@ export class BlackveilMcpServer {
       return false;
     }
 
-    const now = Date.now();
-    this.deps.db.transaction(() => {
-      this.deps.db.raw
-        .prepare(
-          `INSERT OR IGNORE INTO traces (
-            trace_id, short_id, workspace_id, root_agent, status,
-            token_cap, usd_cap, started_at
-          ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?)`,
-        )
-        .run(
-          ctx.trace_id,
-          deriveShortId(ctx.trace_id),
-          ctx.workspace_id,
-          ctx.agent_id,
-          Math.max(1, ctx.remaining_tokens),
-          Math.max(0, ctx.remaining_usd),
-          now,
-        );
+    const defaults = this.deps.getAgents().defaults;
+    this.deps.traceRepo.ensureTrace({
+      traceId: ctx.trace_id,
+      workspaceId: ctx.workspace_id,
+      rootAgent: ctx.call_chain[0] ?? ctx.agent_id,
+      tokenCap: Math.max(1, defaults.max_trace_tokens),
+      usdCap: Math.max(0, defaults.max_trace_usd),
+    });
 
-      const safeParent =
-        ctx.parent_span_id !== null &&
-        this.deps.db.raw
-          .prepare("SELECT 1 FROM spans WHERE span_id = ? LIMIT 1")
-          .get(ctx.parent_span_id) !== undefined
-          ? ctx.parent_span_id
-          : null;
-
-      this.deps.db.raw
-        .prepare(
-          `INSERT OR IGNORE INTO spans (
-            span_id, short_id, trace_id, parent_span_id, depth, agent_id,
-            tool_name, risk_tier, status, started_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'running', ?)`,
-        )
-        .run(
-          ctx.span_id,
-          deriveShortId(ctx.span_id),
-          ctx.trace_id,
-          safeParent,
-          Math.min(5, Math.max(0, ctx.depth)),
-          ctx.agent_id,
-          toolName,
-          now,
-        );
+    this.deps.traceRepo.startSpan({
+      spanId: ctx.span_id,
+      traceId: ctx.trace_id,
+      parentSpanId: ctx.parent_span_id,
+      depth: ctx.depth,
+      agentId: ctx.agent_id,
+      toolName,
+      riskTier: 1,
+      untrustedSource: ctx.untrusted_source,
     });
     return true;
   }
@@ -462,24 +407,14 @@ export class BlackveilMcpServer {
   private finalizeSpanRow(spanId: string, receipt: SpanFinalizeReceipt): void {
     if (this.deps.db.isClosed) return;
     try {
-      this.deps.db.transaction(() => {
-        this.deps.db.raw
-          .prepare(
-            `UPDATE spans
-             SET risk_tier = ?, status = ?, guard_code = ?, untrusted_source = ?,
-                 lock_wait_ms = ?, duration_ms = ?, ended_at = ?
-             WHERE span_id = ?`,
-          )
-          .run(
-            receipt.riskTier,
-            receipt.status,
-            receipt.guardCode,
-            receipt.untrustedSource,
-            receipt.lockWaitMs,
-            receipt.durationMs,
-            Date.now(),
-            spanId,
-          );
+      this.deps.traceRepo.settleSpan({
+        spanId,
+        status: receipt.status,
+        riskTier: receipt.riskTier,
+        guardCode: receipt.guardCode,
+        untrustedSource: receipt.untrustedSource,
+        lockWaitMs: receipt.lockWaitMs,
+        durationMs: receipt.durationMs,
       });
     } catch {
       // ignore if DB closing during shutdown
@@ -544,19 +479,7 @@ export class BlackveilMcpServer {
     const frame = parsedBody.data;
     const isNotification = frame.id === undefined;
 
-    if ((isNotification || frame.method !== "initialize") && session === null) {
-      return reply
-        .code(400)
-        .send(
-          jsonRpcError(
-            frame.id ?? 0,
-            -32600,
-            "Mcp-Session-Id header is required for non-initialize requests",
-          ),
-        );
-    }
-
-    let verifiedDelegation: VerifiedDelegationContext | null = null;
+    let verifiedDelegation: VerifiedCallContext | null = null;
     try {
       verifiedDelegation = this.verifyDelegationHeadersIfPresent(request);
     } catch (err) {
@@ -568,14 +491,112 @@ export class BlackveilMcpServer {
           level: "warn",
           component: "mcp.delegation",
           requestId: request.bvContext.requestId,
-          errorCode: "POLICY_DENIED",
+          errorCode: err.code,
           summary: `Rejected invalid BLACKVEIL_CALL_SIG: ${err.message}`,
         });
-        return reply
-          .code(403)
-          .send(jsonRpcError(frame.id ?? 0, -32003, err.message, { code: "INVALID_CALL_SIG" }));
+        return reply.code(403).send(
+          jsonRpcError(frame.id ?? 0, -32003, err.message, {
+            code: err.code,
+            reason: "INVALID_CALL_SIG",
+          }),
+        );
       }
       throw err;
+    }
+
+    if (verifiedDelegation !== null) {
+      if (frame.method === "initialize" && session === null) {
+        if (!this.deps.delegationControllers.canBindNonceToNewSession(verifiedDelegation.nonce)) {
+          this.deps.logger.auditSecurity({
+            eventType: "AUTH_FAILED",
+            actor: callerPrincipal.authMode,
+            status: "denied",
+            level: "warn",
+            component: "mcp.delegation",
+            requestId: request.bvContext.requestId,
+            errorCode: "UNAUTHORIZED",
+            summary: "Rejected replayed BLACKVEIL_CALL_SIG nonce during MCP initialize",
+          });
+          return reply
+            .code(403)
+            .send(
+              jsonRpcError(
+                frame.id ?? 0,
+                -32003,
+                "BLACKVEIL_CALL_SIG nonce has already been used or revoked",
+                { code: "UNAUTHORIZED", reason: "NONCE_REPLAYED" },
+              ),
+            );
+        }
+      } else if (session !== null) {
+        if (
+          !session.delegated ||
+          session.traceId !== verifiedDelegation.traceId ||
+          session.delegatedSpanId !== verifiedDelegation.parentSpanId ||
+          !this.deps.delegationControllers.verifyOrBindNonceSession(
+            verifiedDelegation.nonce,
+            session.sessionId,
+            verifiedDelegation.expMs,
+          )
+        ) {
+          this.deps.logger.auditSecurity({
+            eventType: "AUTH_FAILED",
+            actor: callerPrincipal.authMode,
+            status: "denied",
+            level: "warn",
+            component: "mcp.delegation",
+            requestId: request.bvContext.requestId,
+            errorCode: "POLICY_DENIED",
+            summary: "Rejected cross-session or mismatched BLACKVEIL_CALL_SIG replay on POST /mcp",
+          });
+          return reply
+            .code(403)
+            .send(
+              jsonRpcError(
+                frame.id ?? 0,
+                -32003,
+                "BLACKVEIL_CALL_SIG nonce does not match bound MCP session",
+                { code: "POLICY_DENIED", reason: "NONCE_REPLAYED" },
+              ),
+            );
+        }
+      }
+    } else if (session?.delegated && session.delegatedSpanId !== null) {
+      const activeSpan = this.deps.traceRepo.lookupActiveSpanForCallSig(session.delegatedSpanId);
+      if (activeSpan !== null) {
+        if (activeSpan.spanStatus !== "running" || activeSpan.traceStatus !== "running") {
+          return reply.code(403).send(
+            jsonRpcError(frame.id ?? 0, -32003, "Delegated parent span is no longer running", {
+              code: "POLICY_DENIED",
+              reason: "INACTIVE_DELEGATED_SPAN",
+            }),
+          );
+        }
+        const liveTaint = activeSpan.spanUntrustedSource ?? activeSpan.traceUntrustedSource;
+        if (liveTaint !== null && session.untrustedSource === null) {
+          session.untrustedSource = liveTaint;
+        }
+        session.remainingTokens = Math.min(
+          session.remainingTokens,
+          Math.max(0, activeSpan.traceRemainingTokens),
+        );
+        session.remainingUsd = Math.min(
+          session.remainingUsd,
+          Math.max(0, activeSpan.traceRemainingUsd),
+        );
+      }
+    }
+
+    if ((isNotification || frame.method !== "initialize") && session === null) {
+      return reply
+        .code(400)
+        .send(
+          jsonRpcError(
+            frame.id ?? 0,
+            -32600,
+            "Mcp-Session-Id header is required for non-initialize requests",
+          ),
+        );
     }
 
     if (isNotification) {
@@ -659,6 +680,7 @@ export class BlackveilMcpServer {
           request,
           session,
           {
+            abortController,
             signal: abortController.signal,
             verifiedDelegation,
             onProgress: (evt) => {
@@ -713,7 +735,7 @@ export class BlackveilMcpServer {
         frame.params,
         request,
         session,
-        { signal: abortController.signal, verifiedDelegation },
+        { abortController, signal: abortController.signal, verifiedDelegation },
       );
     } finally {
       reply.raw.off("close", onClientClose);
@@ -875,8 +897,9 @@ export class BlackveilMcpServer {
     request: FastifyRequest,
     existingSession: McpSession | null,
     execOpts: {
+      abortController: AbortController;
       signal: AbortSignal;
-      verifiedDelegation: VerifiedDelegationContext | null;
+      verifiedDelegation: VerifiedCallContext | null;
       onProgress?: (evt: McpToolProgressEvent) => void;
     },
   ): Promise<{ response: JsonRpcResponse; newSessionId?: string }> {
@@ -915,10 +938,45 @@ export class BlackveilMcpServer {
           workspaceId,
           authMode: principal.authMode === "session" ? "session" : "bearer",
           authSessionId: principal.authSessionId,
-          maxTokens: defaults.max_trace_tokens,
-          maxUsd: defaults.max_trace_usd,
+          maxTokens: execOpts.verifiedDelegation
+            ? Math.min(defaults.max_trace_tokens, execOpts.verifiedDelegation.remainingTokens)
+            : defaults.max_trace_tokens,
+          maxUsd: execOpts.verifiedDelegation
+            ? Math.min(defaults.max_trace_usd, execOpts.verifiedDelegation.remainingUsd)
+            : defaults.max_trace_usd,
+          ...(execOpts.verifiedDelegation ? { traceId: execOpts.verifiedDelegation.traceId } : {}),
           untrustedSource: execOpts.verifiedDelegation?.untrustedSource ?? null,
+          delegated: execOpts.verifiedDelegation !== null,
+          delegatedDepth: execOpts.verifiedDelegation?.depth ?? 0,
+          parentSpanId: execOpts.verifiedDelegation?.parentSpanId ?? null,
+          delegatedSpanId: execOpts.verifiedDelegation?.parentSpanId ?? null,
+          callChain: execOpts.verifiedDelegation
+            ? [...execOpts.verifiedDelegation.callChain]
+            : [clientId],
+          ...(execOpts.verifiedDelegation?.scopePaths !== undefined
+            ? { scopePaths: execOpts.verifiedDelegation.scopePaths }
+            : {}),
+          worktreePath: execOpts.verifiedDelegation?.worktreePath ?? null,
         });
+
+        if (execOpts.verifiedDelegation !== null) {
+          const bound = this.deps.delegationControllers.bindNonceToSession(
+            execOpts.verifiedDelegation.nonce,
+            session.sessionId,
+            execOpts.verifiedDelegation.expMs,
+          );
+          if (!bound) {
+            this.sessionManager.deleteSession(session.sessionId);
+            return {
+              response: jsonRpcError(
+                id,
+                -32003,
+                "BLACKVEIL_CALL_SIG nonce has already been bound to another session",
+                { code: "UNAUTHORIZED", reason: "NONCE_REPLAYED" },
+              ),
+            };
+          }
+        }
 
         this.deps.logger.info("mcp.session", "Initialized MCP session", {
           request_id: request.bvContext.requestId,
@@ -994,11 +1052,33 @@ export class BlackveilMcpServer {
           snapshotManager: this.deps.snapshotManager,
           approvalManager: this.deps.approvalManager,
           policyPipeline: this.deps.policyPipeline,
+          agentRegistry: this.deps.agentRegistry,
+          traceRepo: this.deps.traceRepo,
+          worktreeManager: this.deps.worktreeManager,
+          delegationControllers: this.deps.delegationControllers,
+          signDelegationCallSig: (payload) => {
+            const signed = signCallContextWithMeta(this.callSigKey, payload);
+            this.deps.delegationControllers.attachNonce(
+              payload.parentSpanId,
+              signed.nonce,
+              signed.expMs,
+            );
+            return signed.token;
+          },
+          getLocalOnly: this.deps.getLocalOnly,
+          getDaemonMode: this.deps.getDaemonMode,
+          getConfig: this.deps.getConfig,
           syncer: this.deps.syncer,
           redactor: this.deps.redactor,
           getDriverClient: this.deps.getDriverClient,
           ...(execOpts.onProgress !== undefined ? { onProgress: execOpts.onProgress } : {}),
         };
+
+        this.deps.delegationControllers.register({
+          spanId: callContext.span_id,
+          traceId: callContext.trace_id,
+          controller: execOpts.abortController,
+        });
 
         try {
           const envelope = await this.toolRegistry.invokeTool({
@@ -1014,11 +1094,32 @@ export class BlackveilMcpServer {
             typeof envelope.structuredContent.untrusted_source === "string"
               ? envelope.structuredContent.untrusted_source
               : null;
+          const dbTraceUntrustedAfter = persistedSpan
+            ? (this.deps.traceRepo.getTrace(callContext.trace_id)?.untrustedSource ?? null)
+            : null;
+          const mergedUntrustedSource = responseUntrustedSource ?? dbTraceUntrustedAfter;
+
+          const dataObj =
+            envelope.structuredContent.data !== null &&
+            typeof envelope.structuredContent.data === "object"
+              ? (envelope.structuredContent.data as Record<string, unknown>)
+              : null;
+          const usageObj =
+            dataObj?.usage !== null && typeof dataObj?.usage === "object"
+              ? (dataObj.usage as Record<string, unknown>)
+              : null;
           const outputBytes = Buffer.byteLength(envelope.content[0]?.text ?? "", "utf8");
-          const estimatedTokens = Math.max(1, Math.ceil(outputBytes / 4));
+          const reportedTokens =
+            typeof usageObj?.total_tokens === "number"
+              ? Math.max(0, Math.round(usageObj.total_tokens))
+              : Math.max(1, Math.ceil(outputBytes / 4));
+          const reportedUsd =
+            typeof usageObj?.usd_cost === "number" ? Math.max(0, usageObj.usd_cost) : 0;
+
           this.sessionManager.recordToolOutcome(existingSession, {
-            untrustedSource: responseUntrustedSource,
-            tokensUsed: estimatedTokens,
+            untrustedSource: mergedUntrustedSource,
+            tokensUsed: reportedTokens,
+            usdUsed: reportedUsd,
           });
 
           if (persistedSpan) {
@@ -1037,7 +1138,7 @@ export class BlackveilMcpServer {
                   ? (((envelope.structuredContent.error as Record<string, unknown>)
                       .code as SpanFinalizeReceipt["guardCode"]) ?? null)
                   : null,
-              untrustedSource: responseUntrustedSource,
+              untrustedSource: mergedUntrustedSource,
               durationMs:
                 typeof envelope.structuredContent.duration_ms === "number"
                   ? envelope.structuredContent.duration_ms
@@ -1073,6 +1174,8 @@ export class BlackveilMcpServer {
             err instanceof Error ? err.message : String(err),
           ).text;
           return { response: jsonRpcError(id, -32603, safeMsg) };
+        } finally {
+          this.deps.delegationControllers.unregister(callContext.span_id);
         }
       }
 

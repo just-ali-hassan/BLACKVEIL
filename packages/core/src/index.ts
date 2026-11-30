@@ -34,6 +34,7 @@ export function getCoreMetadata(): CoreHealthMetadata {
 
 export * from "./agents/index.js";
 export * from "./approvals/index.js";
+export * from "./delegation/index.js";
 export * from "./internal/atomic-fs.js";
 export * from "./locks/index.js";
 export * from "./memory/index.js";
@@ -41,3 +42,4 @@ export * from "./policy/index.js";
 export * from "./redaction/index.js";
 export * from "./snapshots/index.js";
 export * from "./sync/index.js";
+export * from "./worktrees/index.js";

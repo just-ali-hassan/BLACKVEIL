@@ -11,6 +11,22 @@ import { McpClientAdapter } from "./mcp-client-adapter.js";
 import type { DnsLookupFn } from "./network-guard.js";
 import { OpenAiHttpAdapter } from "./openai-http-adapter.js";
 
+export interface DelegationSigPayloadInput {
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly depth: number;
+  readonly parentAgent: string;
+  readonly clientId: string;
+  readonly callChain?: readonly string[];
+  readonly remainingTokens?: number;
+  readonly remainingUsd?: number;
+  readonly untrustedSource?: string | null;
+  readonly workspaceId?: string | null;
+  readonly scopePaths?: readonly string[];
+  readonly worktreePath?: string;
+  readonly ttlMs?: number;
+}
+
 export interface AdapterFactoryDependencies {
   readonly getDriverClient: () => RustDriverRpcClient | null;
   readonly secretResolver: SecretResolver;
@@ -21,13 +37,7 @@ export interface AdapterFactoryDependencies {
   readonly getDaemonPort?: () => number;
   readonly fetchFn?: typeof fetch;
   readonly lookupFn?: DnsLookupFn;
-  readonly signDelegationCallSig?: (payload: {
-    traceId: string;
-    spanId: string;
-    depth: number;
-    parentAgent: string;
-    clientId: string;
-  }) => string;
+  readonly signDelegationCallSig?: (payload: DelegationSigPayloadInput) => string;
   readonly onSecurityAudit?: (event: {
     eventType: string;
     errorCode?: string;
@@ -68,6 +78,9 @@ export function createAgentAdapter(
         ...(deps.getDaemonPort !== undefined ? { getDaemonPort: deps.getDaemonPort } : {}),
         ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
         ...(deps.lookupFn !== undefined ? { lookupFn: deps.lookupFn } : {}),
+        ...(deps.signDelegationCallSig !== undefined
+          ? { signDelegationCallSig: deps.signDelegationCallSig }
+          : {}),
         ...(deps.onSecurityAudit !== undefined ? { onSecurityAudit: deps.onSecurityAudit } : {}),
       });
     case "mcp":
@@ -83,6 +96,9 @@ export function createAgentAdapter(
         ...(deps.getDaemonPort !== undefined ? { getDaemonPort: deps.getDaemonPort } : {}),
         ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
         ...(deps.lookupFn !== undefined ? { lookupFn: deps.lookupFn } : {}),
+        ...(deps.signDelegationCallSig !== undefined
+          ? { signDelegationCallSig: deps.signDelegationCallSig }
+          : {}),
         ...(deps.onSecurityAudit !== undefined ? { onSecurityAudit: deps.onSecurityAudit } : {}),
       });
   }
