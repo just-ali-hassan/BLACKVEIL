@@ -6,6 +6,7 @@ export * from "./auth.js";
 export * from "./config.js";
 export * from "./cursor.js";
 export * from "./delegation.js";
+export * from "./desktop.js";
 export * from "./ids.js";
 export * from "./memory.js";
 export * from "./policy.js";

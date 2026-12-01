@@ -1,3 +1,69 @@
+import type {
+  CaptureWindowOcrParams,
+  CaptureWindowOcrResult,
+  CaptureWindowPngTmpParams,
+  CaptureWindowPngTmpResult,
+  DriverDesktopErrorCode,
+  GetWindowMetaParams,
+  InputAbortParams,
+  InputAbortResult,
+  InputActionKind,
+  InputActionParams,
+  InputArmingNotification,
+  InputHandoffParams,
+  InputHandoffResult,
+  InspectTreeParams,
+  InspectTreeResult,
+  InvokePatternParams,
+  ListWindowsParams,
+  ListWindowsResult,
+  OcrLine,
+  ScreenCaptureOutput,
+  ScreenCaptureParams,
+  ScreenCaptureResult,
+  ScreenOcrParams,
+  StartHandoffMonitorParams,
+  StartHandoffMonitorResult,
+  StopHandoffMonitorParams,
+  UiaNode,
+  UiaPattern,
+  WindowBounds,
+  WindowMeta,
+} from "@blackveil/shared";
+
+export type {
+  CaptureWindowOcrParams,
+  CaptureWindowOcrResult,
+  CaptureWindowPngTmpParams,
+  CaptureWindowPngTmpResult,
+  DriverDesktopErrorCode,
+  GetWindowMetaParams,
+  InputAbortParams,
+  InputAbortResult,
+  InputActionKind,
+  InputActionParams,
+  InputArmingNotification,
+  InputHandoffParams,
+  InputHandoffResult,
+  InspectTreeParams,
+  InspectTreeResult,
+  InvokePatternParams,
+  ListWindowsParams,
+  ListWindowsResult,
+  OcrLine,
+  ScreenCaptureOutput,
+  ScreenCaptureParams,
+  ScreenCaptureResult,
+  ScreenOcrParams,
+  StartHandoffMonitorParams,
+  StartHandoffMonitorResult,
+  StopHandoffMonitorParams,
+  UiaNode,
+  UiaPattern,
+  WindowBounds,
+  WindowMeta,
+};
+
 export const DRIVER_PROTOCOL_VERSION = 1 as const;
 export const DRIVER_MAX_FRAME_BYTES = 1024 * 1024;
 export const DRIVER_STDERR_MAX_LINE_BYTES = 16 * 1024;
@@ -211,7 +277,14 @@ export interface JobExitedNotification {
   duration_ms: number;
 }
 
-export type HandoffAbortTrigger = "mouse_move" | "key_press" | "hotkey";
+export type HandoffAbortTrigger =
+  | "mouse_move"
+  | "key_press"
+  | "hotkey"
+  | "api_abort"
+  | "window_drift"
+  | "blacklist_popup"
+  | "timeout";
 
 export interface HandoffUserAbortNotification {
   handoff_id: string;
@@ -239,12 +312,14 @@ export interface DriverRpcLogEntry {
 
 export class DriverRpcError extends Error {
   readonly code: number;
+  readonly errorCode?: string | undefined;
   readonly data: unknown;
 
-  constructor(code: number, message: string, data?: unknown) {
+  constructor(code: number, message: string, data?: unknown, errorCode?: string) {
     super(message);
     this.name = "DriverRpcError";
     this.code = code;
+    this.errorCode = errorCode;
     this.data = data;
   }
 }

@@ -300,7 +300,10 @@ fn ndjson_ping_capabilities_and_clean_eof_exit() {
     let traits: Vec<String> =
         serde_json::from_value(caps_json["result"]["traits"].clone()).unwrap();
     for expected in [
+        "UiAutomationBackend",
         "InputBackend",
+        "ScreenCaptureBackend",
+        "OcrBackend",
         "ProcessSupervisor",
         "HotkeyWatchdog",
         "NotificationBackend",
@@ -308,7 +311,7 @@ fn ndjson_ping_capabilities_and_clean_eof_exit() {
     ] {
         assert!(
             traits.iter().any(|t| t == expected),
-            "missing Phase 1 trait {expected} in {traits:?}"
+            "missing driver trait {expected} in {traits:?}"
         );
     }
     assert_eq!(caps_json["result"]["hotkey"]["registered"], false);
@@ -621,6 +624,98 @@ fn secret_rpc_round_trip_and_cleanup() {
     }));
     let (del_resp, _) = driver.read_until_response(43);
     assert_eq!(del_resp["result"]["deleted"], true);
+
+    let status = driver.close_stdin_and_wait();
+    assert!(status.success());
+}
+
+#[test]
+fn desktop_primitives_fail_closed_and_abort_cleanly() {
+    let mut driver = DriverHarness::spawn();
+
+    // 1. uia.list_windows runs cleanly without hanging in headless sessions
+    driver.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "uia.list_windows",
+        "params": { "visible_only": true }
+    }));
+    let (list_resp, _) = driver.read_until_response(50);
+    assert!(
+        list_resp["result"]["windows"].is_array(),
+        "expected windows array, got {list_resp:?}"
+    );
+
+    // 2. uia.inspect_tree rejects out-of-bounds depth/nodes fail-closed (-32602)
+    driver.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "uia.inspect_tree",
+        "params": { "hwnd": "0x7fffffff", "expected_pid": 999_999, "max_depth": 99 }
+    }));
+    let (bounds_err, _) = driver.read_until_response(51);
+    assert_eq!(bounds_err["error"]["code"], -32602);
+
+    // 3. uia.inspect_tree, uia.invoke_pattern, screen.capture, screen.ocr fail closed on stale HWND
+    for (id, method, params) in [
+        (
+            52u64,
+            "uia.inspect_tree",
+            json!({ "hwnd": "0x7fffffff", "expected_pid": 999_999 }),
+        ),
+        (
+            53u64,
+            "uia.invoke_pattern",
+            json!({ "hwnd": "0x7fffffff", "expected_pid": 999_999, "runtime_id": [42, 1], "pattern": "Invoke" }),
+        ),
+        (
+            54u64,
+            "screen.capture",
+            json!({ "hwnd": "0x7fffffff", "expected_pid": 999_999, "output": "inline_base64" }),
+        ),
+        (
+            55u64,
+            "screen.ocr",
+            json!({ "hwnd": "0x7fffffff", "expected_pid": 999_999 }),
+        ),
+        (
+            56u64,
+            "input.handoff",
+            json!({
+                "handoff_id": "h-stale",
+                "hwnd": "0x7fffffff",
+                "expected_pid": 999_999,
+                "action_type": "click",
+                "arming_delay_ms": 500,
+                "x": 10,
+                "y": 10
+            }),
+        ),
+    ] {
+        driver.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }));
+        let (resp, _) = driver.read_until_response(id);
+        let code = resp["error"]["code"].as_i64().unwrap_or(0);
+        assert!(
+            code == -32017 || code == -32015 || code == -32010,
+            "expected WINDOW_CHANGED/LOCKED_SESSION/WINDOW_STALE for {method}, got {resp:?}"
+        );
+    }
+
+    // 4. input.abort works cleanly even when idle
+    driver.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 57,
+        "method": "input.abort",
+        "params": { "reason": "smoke_check" }
+    }));
+    let (abort_resp, _) = driver.read_until_response(57);
+    assert_eq!(abort_resp["result"]["aborted"], false);
+    assert!(abort_resp["result"]["released_keys"].is_array());
 
     let status = driver.close_stdin_and_wait();
     assert!(status.success());

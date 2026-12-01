@@ -7,13 +7,15 @@ use crate::error::DriverResult;
 use crate::rpc::{
     CaptureWindowOcrParams, CaptureWindowOcrResult, CaptureWindowPngTmpParams,
     CaptureWindowPngTmpResult, GetWindowMetaParams, HotkeyRegisterParams, HotkeyRegisterResult,
-    HotkeyStatus, InputActionParams, InspectTreeParams, InspectTreeResult, InvokePatternParams,
+    HotkeyStatus, InputAbortParams, InputAbortResult, InputActionParams, InputHandoffParams,
+    InputHandoffResult, InspectTreeParams, InspectTreeResult, InvokePatternParams,
     ListWindowsParams, ListWindowsResult, OkResult, ProcKillAllParams, ProcKillAllResult,
     ProcKillJobParams, ProcKillJobResult, ProcResizePtyParams, ProcSpawnParams, ProcSpawnResult,
-    ProcWriteStdinParams, ProcWriteStdinResult, ResetModifiersResult, SecretDeleteParams,
-    SecretDeleteResult, SecretGetParams, SecretGetResult, SecretListKeysResult, SecretSetParams,
-    StartHandoffMonitorParams, StartHandoffMonitorResult, StopHandoffMonitorParams,
-    ToastDismissParams, ToastShowApprovalParams, ToastShowApprovalResult, WindowMeta,
+    ProcWriteStdinParams, ProcWriteStdinResult, ResetModifiersResult, ScreenCaptureParams,
+    ScreenCaptureResult, ScreenOcrParams, SecretDeleteParams, SecretDeleteResult, SecretGetParams,
+    SecretGetResult, SecretListKeysResult, SecretSetParams, StartHandoffMonitorParams,
+    StartHandoffMonitorResult, StopHandoffMonitorParams, ToastDismissParams,
+    ToastShowApprovalParams, ToastShowApprovalResult, WindowMeta,
 };
 
 /// Canonical trait names advertised by `driver.capabilities`.
@@ -44,18 +46,21 @@ pub trait InputBackend: Send + Sync {
     ) -> DriverResult<StartHandoffMonitorResult>;
     fn send_action(&self, params: InputActionParams) -> DriverResult<OkResult>;
     fn stop_handoff_monitor(&self, params: StopHandoffMonitorParams) -> DriverResult<OkResult>;
+    fn handoff(&self, params: InputHandoffParams) -> DriverResult<InputHandoffResult>;
+    fn abort_handoff(&self, params: InputAbortParams) -> DriverResult<InputAbortResult>;
     fn reset_modifier_keys(&self) -> DriverResult<ResetModifiersResult>;
     fn is_handoff_active(&self) -> bool {
         false
     }
 }
 
-/// On-demand window-scoped screen capture.
+/// On-demand window-scoped and overlap-guarded screen capture.
 pub trait ScreenCaptureBackend: Send + Sync {
     fn capture_window_png_tmp(
         &self,
         params: CaptureWindowPngTmpParams,
     ) -> DriverResult<CaptureWindowPngTmpResult>;
+    fn capture_screen(&self, params: ScreenCaptureParams) -> DriverResult<ScreenCaptureResult>;
 }
 
 /// Local in-process OCR returning structured text and bounding boxes.
@@ -65,6 +70,7 @@ pub trait OcrBackend: Send + Sync {
         &self,
         params: CaptureWindowOcrParams,
     ) -> DriverResult<CaptureWindowOcrResult>;
+    fn screen_ocr(&self, params: ScreenOcrParams) -> DriverResult<CaptureWindowOcrResult>;
 }
 
 /// Containment-enforced child process tree supervisor.

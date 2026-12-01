@@ -11,12 +11,12 @@ use crate::error::{DriverError, DriverResult, JsonRpcError, rpc_code};
 use crate::rpc::{
     CaptureWindowOcrParams, CaptureWindowPngTmpParams, DriverCapabilitiesResult, DriverPingParams,
     DriverPingResult, DriverShutdownParams, DriverShutdownResult, GetWindowMetaParams,
-    HotkeyRegisterParams, InputActionParams, InspectTreeParams, InvokePatternParams,
-    JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, ListWindowsParams, PriorityLane,
-    ProcKillAllParams, ProcKillJobParams, ProcResizePtyParams, ProcSpawnParams,
-    ProcWriteStdinParams, RequestId, SecretDeleteParams, SecretGetParams, SecretSetParams,
-    StartHandoffMonitorParams, StopHandoffMonitorParams, ToastDismissParams,
-    ToastShowApprovalParams,
+    HotkeyRegisterParams, InputAbortParams, InputActionParams, InputHandoffParams,
+    InspectTreeParams, InvokePatternParams, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
+    ListWindowsParams, PriorityLane, ProcKillAllParams, ProcKillJobParams, ProcResizePtyParams,
+    ProcSpawnParams, ProcWriteStdinParams, RequestId, ScreenCaptureParams, ScreenOcrParams,
+    SecretDeleteParams, SecretGetParams, SecretSetParams, StartHandoffMonitorParams,
+    StopHandoffMonitorParams, ToastDismissParams, ToastShowApprovalParams,
 };
 use crate::traits::{
     HotkeyWatchdog, InputBackend, NotificationBackend, OcrBackend, ProcessSupervisor,
@@ -198,7 +198,19 @@ impl Dispatcher {
             }
             "proc.kill_all" => {
                 let params: ProcKillAllParams = parse_params(&req.params)?;
-                map_driver_result(self.backends.process.kill_all(params))
+                let reason = params.reason.clone();
+                let mut res = self
+                    .backends
+                    .process
+                    .kill_all(params)
+                    .map_err(|err| err.to_rpc_error())?;
+                if let Ok(abort_res) = self.backends.input.abort_handoff(InputAbortParams {
+                    handoff_id: None,
+                    reason: Some(reason),
+                }) {
+                    res.active_handoff_aborted = res.active_handoff_aborted || abort_res.aborted;
+                }
+                to_json_value(res)
             }
             "uia.list_windows" => {
                 let params: ListWindowsParams = parse_optional_params(&req.params)?;
@@ -228,6 +240,14 @@ impl Dispatcher {
                 let params: StopHandoffMonitorParams = parse_params(&req.params)?;
                 map_driver_result(self.backends.input.stop_handoff_monitor(params))
             }
+            "input.handoff" => {
+                let params: InputHandoffParams = parse_params(&req.params)?;
+                map_driver_result(self.backends.input.handoff(params))
+            }
+            "input.abort" => {
+                let params: InputAbortParams = parse_optional_params(&req.params)?;
+                map_driver_result(self.backends.input.abort_handoff(params))
+            }
             "input.reset_modifiers" => {
                 let _empty: serde_json::Map<String, serde_json::Value> =
                     parse_optional_object_params(&req.params)?;
@@ -240,6 +260,14 @@ impl Dispatcher {
             "capture.window_png_tmp" => {
                 let params: CaptureWindowPngTmpParams = parse_params(&req.params)?;
                 map_driver_result(self.backends.capture.capture_window_png_tmp(params))
+            }
+            "screen.ocr" => {
+                let params: ScreenOcrParams = parse_params(&req.params)?;
+                map_driver_result(self.backends.ocr.screen_ocr(params))
+            }
+            "screen.capture" => {
+                let params: ScreenCaptureParams = parse_params(&req.params)?;
+                map_driver_result(self.backends.capture.capture_screen(params))
             }
             "hotkey.register" => {
                 let params: HotkeyRegisterParams = parse_optional_params(&req.params)?;
@@ -350,6 +378,7 @@ pub fn method_priority_lane(method: &str) -> PriorityLane {
         | "driver.shutdown"
         | "proc.kill_job"
         | "proc.kill_all"
+        | "input.abort"
         | "input.reset_modifiers"
         | "input.stop_handoff_monitor"
         | "hotkey.register"
@@ -408,10 +437,11 @@ mod tests {
     use crate::PROTOCOL_VERSION;
     use crate::rpc::{
         CaptureWindowOcrResult, CaptureWindowPngTmpResult, HotkeyRegisterResult, HotkeyStatus,
-        InspectTreeResult, JsonRpcNotification, ListWindowsResult, OkResult, ProcKillAllResult,
-        ProcKillJobResult, ProcSpawnResult, ProcWriteStdinResult, ResetModifiersResult,
-        SecretDeleteResult, SecretGetResult, SecretListKeysResult, StartHandoffMonitorResult,
-        ToastShowApprovalResult, WindowMeta,
+        InputAbortResult, InputHandoffResult, InspectTreeResult, JsonRpcNotification,
+        ListWindowsResult, OkResult, ProcKillAllResult, ProcKillJobResult, ProcSpawnResult,
+        ProcWriteStdinResult, ResetModifiersResult, ScreenCaptureResult, SecretDeleteResult,
+        SecretGetResult, SecretListKeysResult, StartHandoffMonitorResult, ToastShowApprovalResult,
+        WindowMeta,
     };
     use crate::traits::ALL_TRAIT_NAMES;
 
@@ -445,6 +475,12 @@ mod tests {
         fn stop_handoff_monitor(&self, _: StopHandoffMonitorParams) -> DriverResult<OkResult> {
             Err(DriverError::not_implemented("input.stop_handoff_monitor"))
         }
+        fn handoff(&self, _: InputHandoffParams) -> DriverResult<InputHandoffResult> {
+            Err(DriverError::not_implemented("input.handoff"))
+        }
+        fn abort_handoff(&self, _: InputAbortParams) -> DriverResult<InputAbortResult> {
+            Err(DriverError::not_implemented("input.abort"))
+        }
         fn reset_modifier_keys(&self) -> DriverResult<ResetModifiersResult> {
             Err(DriverError::not_implemented("input.reset_modifiers"))
         }
@@ -457,6 +493,9 @@ mod tests {
         ) -> DriverResult<CaptureWindowPngTmpResult> {
             Err(DriverError::not_implemented("capture.window_png_tmp"))
         }
+        fn capture_screen(&self, _: ScreenCaptureParams) -> DriverResult<ScreenCaptureResult> {
+            Err(DriverError::not_implemented("screen.capture"))
+        }
     }
 
     impl OcrBackend for StubBackend {
@@ -468,6 +507,9 @@ mod tests {
             _: CaptureWindowOcrParams,
         ) -> DriverResult<CaptureWindowOcrResult> {
             Err(DriverError::not_implemented("capture.window_ocr"))
+        }
+        fn screen_ocr(&self, _: ScreenOcrParams) -> DriverResult<CaptureWindowOcrResult> {
+            Err(DriverError::not_implemented("screen.ocr"))
         }
     }
 
@@ -660,10 +702,69 @@ mod tests {
     #[test]
     fn dispatch_stub_trait_returns_domain_error_range() {
         let dispatcher = make_dispatcher();
-        let outcome = dispatcher
-            .dispatch_line(r#"{"jsonrpc":"2.0","id":4,"method":"uia.list_windows","params":{}}"#);
-        let err = outcome.response.error.expect("expected stub error");
-        assert!((-32099..=-32000).contains(&err.code));
-        assert_eq!(err.code, rpc_code::NOT_IMPLEMENTED);
+        for (method, params) in [
+            ("uia.list_windows", r#"{}"#),
+            ("screen.capture", r#"{}"#),
+            ("screen.ocr", r#"{}"#),
+            ("input.abort", r#"{}"#),
+            (
+                "input.handoff",
+                r#"{"handoff_id":"h1","hwnd":"0x1","expected_pid":1,"action_type":"click"}"#,
+            ),
+        ] {
+            let line =
+                format!(r#"{{"jsonrpc":"2.0","id":4,"method":"{method}","params":{params}}}"#);
+            let outcome = dispatcher.dispatch_line(&line);
+            let err = outcome.response.error.expect("expected stub error");
+            assert!((-32099..=-32000).contains(&err.code));
+            assert_eq!(err.code, rpc_code::NOT_IMPLEMENTED);
+        }
+    }
+
+    #[test]
+    fn error_codes_map_deterministically() {
+        let cases = [
+            (
+                DriverError::UipiElevatedWindow("admin".to_owned()),
+                rpc_code::UIPI_ELEVATED_WINDOW,
+                "UIPI_ELEVATED_WINDOW",
+            ),
+            (
+                DriverError::BlacklistDenied("1password".to_owned()),
+                rpc_code::BLACKLIST_DENIED,
+                "BLACKLIST_DENIED",
+            ),
+            (
+                DriverError::PhysicalOverrideAbort("mouse_move".to_owned()),
+                rpc_code::PHYSICAL_OVERRIDE_ABORT,
+                "PHYSICAL_OVERRIDE_ABORT",
+            ),
+            (
+                DriverError::WindowChanged("pid mismatch".to_owned()),
+                rpc_code::WINDOW_CHANGED,
+                "WINDOW_CHANGED",
+            ),
+            (
+                DriverError::LockedSession("winlogon".to_owned()),
+                rpc_code::LOCKED_SESSION,
+                "LOCKED_SESSION",
+            ),
+            (
+                DriverError::FeatureDisabled("desktop".to_owned()),
+                rpc_code::FEATURE_DISABLED,
+                "FEATURE_DISABLED",
+            ),
+        ];
+        for (err, expected_code, expected_name) in cases {
+            let rpc = err.to_rpc_error();
+            assert_eq!(rpc.code, expected_code);
+            assert_eq!(
+                rpc.data
+                    .as_ref()
+                    .and_then(|d| d.get("error_code"))
+                    .and_then(|v| v.as_str()),
+                Some(expected_name)
+            );
+        }
     }
 }
