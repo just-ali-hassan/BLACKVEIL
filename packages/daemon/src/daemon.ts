@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
+import type { ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
 import {
@@ -8,6 +9,8 @@ import {
   type DelegationSigPayloadInput,
   type DriverCapabilitiesResult,
   type DriverClientStatus,
+  type HandoffUserAbortNotification,
+  type InputArmingNotification,
   type KillTriggeredNotification,
   type McpClientAdapter,
   RustDriverRpcClient,
@@ -17,6 +20,7 @@ import {
   AgentRegistry,
   ApprovalManager,
   type ApprovalRecord,
+  atomicWriteFile,
   BrainMetaMcpSchemaPinStore,
   ContextSyncer,
   canonicalizeTargetPath,
@@ -78,6 +82,7 @@ import {
   TracesQuerySchema,
   WorktreeIdSchema,
   WorktreesQuerySchema,
+  z,
 } from "@blackveil/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import YAML from "yaml";
@@ -91,6 +96,7 @@ import {
 } from "./auth/perimeter.js";
 import { LoopbackAuthService } from "./auth/session.js";
 import { type BlackveilHomePaths, bootstrapBlackveilHome } from "./bootstrap.js";
+import { DaemonBrowserManager } from "./browser-manager.js";
 import type { AgentsYaml, ConfigYaml, PolicyYaml } from "./config/schemas.js";
 import {
   acquireDaemonLock,
@@ -103,11 +109,33 @@ import {
 } from "./lock.js";
 import { DaemonLogger, type LogLevel, resolveLogLevel } from "./logging/logger.js";
 import { BlackveilMcpServer, signDelegationCallSigWithMeta } from "./mcp/server.js";
+import { mapDriverRpcErrorToPolicyError } from "./mcp/tools/desktop-tools.js";
+import type { ActiveHandoffInfo } from "./mcp/tools/types.js";
 import { hardenOwnerOnlyAcl } from "./security/acl.js";
 
 const BODY_LIMIT_BYTES = 1024 * 1024; // 1 MB
 
+const HandoffAbortBodySchema = z
+  .object({
+    handoff_id: z.string().min(1).max(128).optional(),
+    reason: z.string().max(256).optional(),
+  })
+  .strict();
+
+const LocalOnlyPatchBodySchema = z
+  .object({
+    local_only: z.boolean(),
+  })
+  .strict();
+
 export type DaemonMode = "active" | "safe_mode" | "panic_halt";
+
+export interface DaemonStreamEvent {
+  readonly v: 1;
+  readonly ts: string;
+  readonly type: string;
+  readonly payload: Record<string, unknown>;
+}
 
 export interface PanicReceipt {
   ts: string;
@@ -268,6 +296,7 @@ export class BlackveilDaemon {
   readonly authToken: string;
   readonly localOnlyLocked: boolean;
   readonly app: FastifyInstance;
+  readonly browserManager: DaemonBrowserManager;
   private readonly mcpServer: BlackveilMcpServer;
   private readonly callSigKey = randomBytes(32);
 
@@ -277,7 +306,14 @@ export class BlackveilDaemon {
   private boundPort = 0;
   private daemonMode: DaemonMode;
   private localOnly: boolean;
+  private activeHandoff: ActiveHandoffInfo | null = null;
   private lastPanicReceipt: PanicReceipt | null = null;
+  private panicTeardownPromise: Promise<void> | null = null;
+  private readonly sseEventClients = new Set<{
+    res: ServerResponse;
+    keepaliveTimer: ReturnType<typeof setInterval>;
+  }>();
+  private readonly daemonEventListeners = new Set<(evt: DaemonStreamEvent) => void>();
   private stopped = false;
   private stopPromise: Promise<void> | null = null;
 
@@ -401,6 +437,27 @@ export class BlackveilDaemon {
           },
         }),
     });
+    this.browserManager = new DaemonBrowserManager({
+      blackveilHome: params.paths.homeDir,
+      getLocalOnly: () => this.localOnly,
+      getDaemonPort: () => this.boundPort,
+      getEffectivePolicy: () => this.effectivePolicy,
+      redactor: params.redactor,
+      getDriverClient: () => this.driverClient,
+      isPanicHalted: () => this.daemonMode === "panic_halt" || this.stopped,
+      onSecurityAudit: (evt) => {
+        this.logger.auditSecurity({
+          eventType: evt.eventType,
+          actor: "browser:cdp",
+          status: evt.status,
+          level: evt.level,
+          component: "browser.guard",
+          ...(evt.errorCode !== undefined ? { errorCode: evt.errorCode } : {}),
+          summary: evt.summary,
+          ...(evt.meta !== undefined ? { meta: evt.meta } : {}),
+        });
+      },
+    });
     this.policyPipeline = new PolicyPipeline({
       fileLockManager: params.fileLockManager,
       redactor: params.redactor,
@@ -414,6 +471,33 @@ export class BlackveilDaemon {
       }),
       getEffectivePolicy: () => this.effectivePolicy,
       getWorkspace: (workspaceId) => this.workspaceRepo.getById(workspaceId),
+      driverWindowMetaResolver: async (hwnd) => {
+        const client = this.driverClient;
+        if (client?.currentStatus !== "ready") {
+          throw new PolicyGuardError(
+            "SAFE_MODE_ACTIVE",
+            "blackveil-driver is unavailable; cannot resolve target window metadata",
+            { stage: 3, retryable: true },
+          );
+        }
+        try {
+          const meta = await client.uia.getWindowMeta({ hwnd });
+          return {
+            hwnd: meta.hwnd,
+            pid: meta.pid,
+            exe_name: meta.exe_name,
+            exe_path: meta.exe_path,
+            title: meta.title,
+            class_name: meta.class_name,
+            is_elevated: meta.is_elevated,
+          };
+        } catch (err) {
+          throw mapDriverRpcErrorToPolicyError(err, 3);
+        }
+      },
+      isLiveBrowserSession: (traceId) => this.browserManager.isLiveTrace(traceId),
+      resolveActiveBrowserUrl: (traceId, pageId) =>
+        this.browserManager.getActivePageUrl(traceId, pageId),
       hasTraceGrant: ({
         context,
         toolName,
@@ -501,6 +585,53 @@ export class BlackveilDaemon {
       logger: params.logger,
       callSigKey: this.callSigKey,
       getDriverClient: () => this.driverClient,
+      browserManager: this.browserManager,
+      tmpDir: params.paths.tmpDir,
+      onHandoffStateChange: (update) => {
+        if (update.action === "claim") {
+          const prev = this.activeHandoff;
+          if (prev !== null && prev.handoff_id !== update.state.handoff_id) {
+            throw new PolicyGuardError(
+              "POLICY_DENIED",
+              `CONFLICT: Foreground CURSOR_HANDOFF '${prev.handoff_id}' is already active`,
+              {
+                stage: 8,
+                details: { conflict: true, active_handoff_id: prev.handoff_id },
+              },
+            );
+          }
+          this.activeHandoff = update.state;
+          this.emitDaemonEvent({
+            type: "cursor_handoff.state",
+            payload: {
+              state: update.state.state,
+              handoff_id: update.state.handoff_id,
+              hwnd: update.state.hwnd,
+              expected_pid: update.state.expected_pid,
+              action_type: update.state.action_type ?? null,
+              arming_ms: update.state.arming_delay_ms,
+              started_at: update.state.started_at,
+            },
+          });
+          return;
+        }
+
+        const prev = this.activeHandoff;
+        if (prev !== null && prev.handoff_id === update.handoff_id) {
+          this.activeHandoff = null;
+          this.emitDaemonEvent({
+            type: "cursor_handoff.state",
+            payload: {
+              state: "completed",
+              handoff_id: prev.handoff_id,
+              hwnd: prev.hwnd,
+              expected_pid: prev.expected_pid,
+              action_type: prev.action_type ?? null,
+              started_at: prev.started_at,
+            },
+          });
+        }
+      },
       getEffectivePolicy: () => this.effectivePolicy,
       getLocalOnly: () => this.localOnly,
       getDaemonMode: () => this.daemonMode,
@@ -947,6 +1078,14 @@ export class BlackveilDaemon {
       void this.handleDriverKillTriggered(notif);
     });
 
+    client.on("input_arming", (notif) => {
+      this.handleDriverInputArming(notif);
+    });
+
+    client.on("handoff_user_abort", (notif) => {
+      this.handleDriverHandoffUserAbort(notif);
+    });
+
     client.on("toast_action", (notif) => {
       void this.toastBridge.handleToastAction(notif);
     });
@@ -994,13 +1133,224 @@ export class BlackveilDaemon {
     }
   }
 
+  onDaemonEvent(listener: (evt: DaemonStreamEvent) => void): () => void {
+    this.daemonEventListeners.add(listener);
+    return () => {
+      this.daemonEventListeners.delete(listener);
+    };
+  }
+
+  private emitDaemonEvent(params: { type: string; payload: Record<string, unknown> }): void {
+    const redactedPayload = this.redactor.redactValue(params.payload).value as Record<
+      string,
+      unknown
+    >;
+    const event: DaemonStreamEvent = {
+      v: 1,
+      ts: new Date().toISOString(),
+      type: params.type,
+      payload: redactedPayload,
+    };
+
+    for (const listener of this.daemonEventListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Listener errors must never crash daemon event broadcast
+      }
+    }
+
+    if (this.sseEventClients.size > 0) {
+      const frame = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+      for (const client of [...this.sseEventClients]) {
+        if (client.res.destroyed || client.res.writableEnded) {
+          clearInterval(client.keepaliveTimer);
+          this.sseEventClients.delete(client);
+          continue;
+        }
+        try {
+          client.res.write(frame);
+        } catch {
+          clearInterval(client.keepaliveTimer);
+          this.sseEventClients.delete(client);
+        }
+      }
+    }
+  }
+
+  private closeSseEventClients(): void {
+    for (const client of this.sseEventClients) {
+      clearInterval(client.keepaliveTimer);
+      try {
+        if (!client.res.destroyed && !client.res.writableEnded) {
+          client.res.end();
+        }
+      } catch {
+        // Ignore SSE close errors on shutdown
+      }
+    }
+    this.sseEventClients.clear();
+  }
+
+  private handleDriverInputArming(notif: InputArmingNotification): void {
+    const prev = this.activeHandoff;
+    if (prev !== null && prev.handoff_id !== notif.handoff_id) {
+      return;
+    }
+    const redactedHwnd = this.redactor.redactText(notif.hwnd).text;
+    const armingDelayMs = notif.arming_delay_ms;
+    const startedAt = new Date(notif.ts_ms).toISOString();
+    this.activeHandoff = {
+      handoff_id: notif.handoff_id,
+      hwnd: redactedHwnd,
+      expected_pid: notif.expected_pid,
+      ...(prev?.action_type !== undefined ? { action_type: prev.action_type } : {}),
+      state: "arming",
+      arming_delay_ms: armingDelayMs,
+      started_at: prev?.started_at ?? startedAt,
+    };
+
+    this.logger.info("desktop.handoff", "Cursor handoff arming window started", {
+      handoff_id: notif.handoff_id,
+      hwnd: redactedHwnd,
+      expected_pid: notif.expected_pid,
+      arming_delay_ms: armingDelayMs,
+    });
+
+    this.emitDaemonEvent({
+      type: "cursor_handoff.state",
+      payload: {
+        state: "arming",
+        handoff_id: notif.handoff_id,
+        hwnd: redactedHwnd,
+        expected_pid: notif.expected_pid,
+        arming_ms: armingDelayMs,
+        started_at: startedAt,
+      },
+    });
+  }
+
+  private handleDriverHandoffUserAbort(notif: HandoffUserAbortNotification): void {
+    const prev = this.activeHandoff;
+    if (prev && prev.handoff_id === notif.handoff_id) {
+      this.activeHandoff = null;
+    }
+
+    this.logger.auditSecurity({
+      eventType: "CURSOR_HANDOFF_USER_ABORT",
+      actor: "user:physical_override",
+      status: "aborted",
+      level: "warn",
+      component: "desktop.handoff",
+      errorCode: "PHYSICAL_OVERRIDE_ABORT",
+      summary: `Cursor handoff ${notif.handoff_id} aborted by trigger '${notif.trigger}'`,
+      meta: {
+        handoff_id: notif.handoff_id,
+        trigger: notif.trigger,
+        ts_ms: notif.ts_ms,
+      },
+    });
+
+    this.emitDaemonEvent({
+      type: "cursor_handoff.state",
+      payload: {
+        state: "user_aborted",
+        handoff_id: notif.handoff_id,
+        trigger: notif.trigger,
+        started_at: new Date(notif.ts_ms).toISOString(),
+      },
+    });
+  }
+
+  private async abortActiveHandoff(params: {
+    handoffId?: string;
+    reason: string;
+    actor: string;
+  }): Promise<{
+    aborted: boolean;
+    handoff_id: string | null;
+    released_keys: string[];
+  }> {
+    const targetId = params.handoffId ?? this.activeHandoff?.handoff_id;
+    let aborted = false;
+    let resolvedId: string | null = targetId ?? null;
+    let releasedKeys: string[] = [];
+
+    if (this.driverClient && this.driverClient.currentStatus === "ready") {
+      try {
+        const res = await this.driverClient.input.abort({
+          ...(targetId !== undefined ? { handoff_id: targetId } : {}),
+          reason: params.reason,
+        });
+        aborted = res.aborted;
+        resolvedId = res.handoff_id ?? resolvedId;
+        releasedKeys = [...res.released_keys];
+      } catch (err) {
+        this.logger.warn("desktop.handoff", "Failed to abort active handoff via driver", {
+          error_message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (
+      this.activeHandoff !== null &&
+      (targetId === undefined || this.activeHandoff.handoff_id === targetId || aborted)
+    ) {
+      const prev = this.activeHandoff;
+      this.activeHandoff = null;
+      this.emitDaemonEvent({
+        type: "cursor_handoff.state",
+        payload: {
+          state: "user_aborted",
+          handoff_id: resolvedId ?? prev.handoff_id,
+          hwnd: prev.hwnd,
+          expected_pid: prev.expected_pid,
+          reason: params.reason,
+          started_at: prev.started_at,
+        },
+      });
+    }
+
+    if (aborted || targetId !== undefined) {
+      this.logger.auditSecurity({
+        eventType: "CURSOR_HANDOFF_USER_ABORT",
+        actor: params.actor,
+        status: aborted ? "aborted" : "idle",
+        level: "warn",
+        component: "desktop.handoff",
+        summary: `Handoff abort requested (${params.reason}): aborted=${aborted}`,
+        meta: {
+          handoff_id: resolvedId,
+          aborted,
+          released_keys: releasedKeys,
+        },
+      });
+    }
+
+    return {
+      aborted,
+      handoff_id: resolvedId,
+      released_keys: releasedKeys,
+    };
+  }
+
   private async handleDriverKillTriggered(notif: KillTriggeredNotification): Promise<void> {
+    this.activeHandoff = null;
     this.latchPanicHalt({
       source: "hotkey",
       terminatedJobs: notif.terminated_jobs,
       chord: notif.chord,
     });
-    await this.worktreeManager.reconcileActiveWorktrees().catch(() => {});
+    const priorTeardown = this.panicTeardownPromise;
+    const teardown = (async () => {
+      if (priorTeardown !== null) {
+        await priorTeardown.catch(() => {});
+      }
+      await this.browserManager.closeAll("hotkey_kill_triggered").catch(() => 0);
+      await this.worktreeManager.reconcileActiveWorktrees().catch(() => {});
+    })();
+    this.panicTeardownPromise = teardown;
+    await teardown;
   }
 
   private latchPanicHalt(params: {
@@ -1055,6 +1405,11 @@ export class BlackveilDaemon {
       errorCode: "PANIC_HALT_ACTIVE",
       summary: `Panic halt latched via ${params.source}: terminated_jobs=${receipt.terminated_jobs}, revoked_approvals=${receipt.revoked_approvals}, released_locks=${receipt.released_locks}`,
       meta: { ...receipt },
+    });
+
+    this.emitDaemonEvent({
+      type: "panic.triggered",
+      payload: { ...receipt },
     });
 
     return receipt;
@@ -1131,12 +1486,55 @@ export class BlackveilDaemon {
         active_locks_count: counts.activeLocksCount,
         pending_approvals_count: counts.pendingApprovalsCount,
         retained_dirty_worktrees_count: counts.retainedDirtyWorktreesCount,
-        active_handoff: null,
+        active_handoff: this.activeHandoff,
+        active_browsers_count: this.browserManager.activeCount,
         session_tokens: 0,
         session_usd: 0,
         local_only: this.localOnly,
         local_only_locked: this.localOnlyLocked,
         last_panic_receipt: this.lastPanicReceipt,
+      });
+    });
+
+    // 3a. Authenticated loopback Server-Sent Events stream (driver.input_arming, handoff, panic)
+    this.app.get("/api/v1/events", async (request, reply) => {
+      reply.hijack();
+      const raw = reply.raw;
+      raw.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+        "x-content-type-options": "nosniff",
+      });
+
+      const statusPayload = this.redactor.redactValue({
+        daemon_mode: this.daemonMode,
+        driver_status: this.driverStatus,
+        local_only: this.localOnly,
+        active_handoff: this.activeHandoff,
+        active_browsers_count: this.browserManager.activeCount,
+      }).value as Record<string, unknown>;
+      const initialEvent: DaemonStreamEvent = {
+        v: 1,
+        ts: new Date().toISOString(),
+        type: "daemon.status",
+        payload: statusPayload,
+      };
+      raw.write(`event: ${initialEvent.type}\ndata: ${JSON.stringify(initialEvent)}\n\n`);
+
+      const keepaliveTimer = setInterval(() => {
+        if (!raw.destroyed && !raw.writableEnded) {
+          raw.write(": keepalive\n\n");
+        }
+      }, 15_000);
+      keepaliveTimer.unref();
+
+      const clientEntry = { res: raw, keepaliveTimer };
+      this.sseEventClients.add(clientEntry);
+
+      request.raw.on("close", () => {
+        clearInterval(keepaliveTimer);
+        this.sseEventClients.delete(clientEntry);
       });
     });
 
@@ -1177,17 +1575,23 @@ export class BlackveilDaemon {
 
     // 4. Panic Kill (idempotent)
     this.app.post("/api/v1/panic/kill", async (request) => {
-      if (this.daemonMode === "panic_halt" && this.lastPanicReceipt !== null) {
-        return buildSuccessEnvelope(request, {
-          daemon_mode: this.daemonMode,
-          ...this.lastPanicReceipt,
-        });
+      if (this.daemonMode === "panic_halt") {
+        if (this.panicTeardownPromise !== null) {
+          await this.panicTeardownPromise.catch(() => {});
+        }
+        if (this.lastPanicReceipt !== null) {
+          return buildSuccessEnvelope(request, {
+            daemon_mode: this.daemonMode,
+            ...this.lastPanicReceipt,
+          });
+        }
       }
 
       // Latch panic_halt, abort controllers, revoke pending approvals, and mark DB killed
       // synchronously BEFORE any async driver/worktree teardown so zero new calls pass Stage 1.
       const now = Date.now();
       this.daemonMode = "panic_halt";
+      this.activeHandoff = null;
       this.delegationControllers.abortAll(
         new PolicyGuardError("PANIC_HALT_ACTIVE", "Emergency panic halt (api)"),
       );
@@ -1197,24 +1601,36 @@ export class BlackveilDaemon {
         this.db.raw.prepare("DELETE FROM file_locks").run(),
       );
 
-      let terminatedJobs = 0;
-      if (this.driverClient && this.driverClient.currentStatus === "ready") {
-        const killRes = await this.driverClient.proc.killAll({ reason: "api_panic_kill" });
-        terminatedJobs = killRes.terminated_jobs;
-        await this.driverClient.input.resetModifiers().catch(() => {});
-      }
+      let receipt!: PanicReceipt;
+      const priorTeardown = this.panicTeardownPromise;
+      const teardown = (async () => {
+        if (priorTeardown !== null) {
+          await priorTeardown.catch(() => {});
+        }
+        let terminatedJobs = 0;
+        if (this.driverClient && this.driverClient.currentStatus === "ready") {
+          await this.driverClient.input.abort({ reason: "api_panic_kill" }).catch(() => {});
+          const killRes = await this.driverClient.proc.killAll({ reason: "api_panic_kill" });
+          terminatedJobs = killRes.terminated_jobs;
+          await this.driverClient.input.resetModifiers().catch(() => {});
+        }
 
-      await this.worktreeManager.reconcileActiveWorktrees().catch(() => {});
+        await this.browserManager.closeAll("api_panic_kill").catch(() => 0);
+        await this.worktreeManager.reconcileActiveWorktrees().catch(() => {});
 
-      const receipt = this.latchPanicHalt({
-        source: "api",
-        terminatedJobs,
-        now,
-        alreadyLatched: {
-          revokedApprovals: revokedApprovalsList.length,
-          releasedLocks: locksRes.changes,
-        },
-      });
+        receipt = this.latchPanicHalt({
+          source: "api",
+          terminatedJobs,
+          now,
+          alreadyLatched: {
+            revokedApprovals: revokedApprovalsList.length,
+            releasedLocks: locksRes.changes,
+          },
+        });
+      })();
+
+      this.panicTeardownPromise = teardown;
+      await teardown;
 
       return buildSuccessEnvelope(request, {
         daemon_mode: this.daemonMode,
@@ -1234,6 +1650,10 @@ export class BlackveilDaemon {
         });
       }
 
+      if (this.panicTeardownPromise !== null) {
+        await this.panicTeardownPromise.catch(() => {});
+      }
+      this.panicTeardownPromise = null;
       this.daemonMode = targetMode;
       const resumedAt = new Date().toISOString();
       this.logger.auditSecurity({
@@ -1832,6 +2252,20 @@ export class BlackveilDaemon {
         new PolicyGuardError("IDLE_TIMEOUT", `Trace '${traceId}' cancelled by operator`),
       );
       const cancelResult = this.traceRepo.cancelTrace(traceId);
+      if (this.activeHandoff !== null) {
+        const treeForHandoff = this.traceRepo.getTraceWithSpans(traceId);
+        const matchesTrace = treeForHandoff?.spans.some((s) =>
+          this.activeHandoff?.handoff_id.startsWith(`hnd_${s.spanId.replace(/^spn_/, "")}`),
+        );
+        if (matchesTrace) {
+          await this.abortActiveHandoff({
+            handoffId: this.activeHandoff.handoff_id,
+            reason: "trace_cancelled",
+            actor: request.bvContext.authMode === "session" ? "web:traces" : "cli:traces",
+          }).catch(() => {});
+        }
+      }
+      await this.browserManager.closeTrace(traceId, "trace_cancelled").catch(() => false);
       await this.worktreeManager.reconcileActiveWorktrees(traceId).catch(() => {});
 
       const updatedTrace = cancelResult.trace ?? existing;
@@ -2134,6 +2568,109 @@ export class BlackveilDaemon {
         backpressured,
       });
     });
+
+    // 13. Phase 4 — Cursor Handoff Abort & Policy Inspection / Local-Only Toggle
+    this.app.post("/api/v1/handoff/abort", async (request) => {
+      const bodyParse = HandoffAbortBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid handoff abort payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const actor = request.bvContext.authMode === "session" ? "web:handoff" : "cli:handoff";
+      const result = await this.abortActiveHandoff({
+        ...(bodyParse.data.handoff_id !== undefined
+          ? { handoffId: bodyParse.data.handoff_id }
+          : {}),
+        reason: bodyParse.data.reason ?? "api_abort",
+        actor,
+      });
+
+      return buildSuccessEnvelope(request, result);
+    });
+
+    this.app.get("/api/v1/policy", async (request) => {
+      return buildSuccessEnvelope(request, {
+        version: this.effectivePolicy.version,
+        default_trust_preset: this.effectivePolicy.defaultTrustPreset,
+        approval_ttl_ms: this.effectivePolicy.approvalTtlMs,
+        local_only: this.localOnly,
+        local_only_locked: this.localOnlyLocked,
+        features: { ...this.config.features },
+        kernel_immutable_summary: {
+          sensitive_paths_count: this.effectivePolicy.kernelImmutableSummary.sensitivePathsCount,
+          sensitive_windows_count:
+            this.effectivePolicy.kernelImmutableSummary.sensitiveWindowsCount,
+          sensitive_domains_count:
+            this.effectivePolicy.kernelImmutableSummary.sensitiveDomainsCount,
+        },
+        custom_blacklists: {
+          paths: [...this.effectivePolicy.customPaths],
+          windows: [...this.effectivePolicy.customWindows],
+          domains: [...this.effectivePolicy.customDomains],
+        },
+      });
+    });
+
+    this.app.patch("/api/v1/policy/local-only", async (request) => {
+      const bodyParse = LocalOnlyPatchBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid local-only payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const nextLocalOnly = bodyParse.data.local_only;
+      if (this.localOnlyLocked && !nextLocalOnly) {
+        throw new PolicyGuardError(
+          "POLICY_DENIED",
+          "Cannot disable local_only while BLACKVEIL_LOCAL_ONLY=1 lock is active",
+          { details: { local_only_locked: true } },
+        );
+      }
+
+      const rawYamlText = await fs.readFile(this.paths.configPath, "utf8");
+      const parsedObj = (YAML.parse(rawYamlText) ?? {}) as Record<string, unknown>;
+      parsedObj.local_only = nextLocalOnly;
+      await atomicWriteFile(this.paths.configPath, YAML.stringify(parsedObj));
+
+      this.localOnly = nextLocalOnly;
+      (this.config as { local_only: boolean }).local_only = nextLocalOnly;
+
+      const actor = request.bvContext.authMode === "session" ? "web:policy" : "cli:policy";
+      this.logger.auditSecurity({
+        eventType: nextLocalOnly ? "LOCAL_ONLY_ENABLED" : "LOCAL_ONLY_DISABLED",
+        actor,
+        status: "updated",
+        level: "info",
+        component: "policy.local_only",
+        requestId: request.bvContext.requestId,
+        summary: `Updated local_only=${nextLocalOnly} (persisted to config.yaml)`,
+        meta: {
+          local_only: nextLocalOnly,
+          local_only_locked: this.localOnlyLocked,
+        },
+      });
+
+      this.emitDaemonEvent({
+        type: "daemon.status",
+        payload: {
+          daemon_mode: this.daemonMode,
+          driver_status: this.driverStatus,
+          local_only: this.localOnly,
+          active_handoff: this.activeHandoff,
+          active_browsers_count: this.browserManager.activeCount,
+        },
+      });
+
+      return buildSuccessEnvelope(request, {
+        local_only: this.localOnly,
+        local_only_locked: this.localOnlyLocked,
+      });
+    });
   }
 
   async getMemoryStatus(): Promise<MemoryStatusDto> {
@@ -2223,7 +2760,17 @@ export class BlackveilDaemon {
     this.approvalManager.dispose();
     this.mcpServer.dispose();
     this.authService.dispose();
+    this.closeSseEventClients();
     await this.app.close().catch(() => {});
+
+    if (this.activeHandoff !== null) {
+      await this.abortActiveHandoff({
+        reason: "daemon_shutdown",
+        actor: "daemon:shutdown",
+      }).catch(() => {});
+    }
+    await this.browserManager.closeAll("daemon_shutdown").catch(() => 0);
+
     await this.embeddingQueue.close().catch(() => {});
     await Promise.resolve(this.embeddingProvider?.dispose?.()).catch(() => {});
     await this.syncer.dispose().catch(() => {});

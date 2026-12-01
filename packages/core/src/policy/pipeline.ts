@@ -89,6 +89,7 @@ export interface RiskClassificationInput<TInput> {
   readonly canonicalWindows: readonly CanonicalWindowMeta[];
   readonly shell: ShellClassificationResult | null;
   readonly isOutsideWorkspace: boolean;
+  readonly isLiveBrowserSession?: boolean;
 }
 
 export interface RiskClassificationDecision {
@@ -119,14 +120,29 @@ export interface PolicyToolDescriptor<TInput, TOutput> {
   readonly defaultLockMode?: FileLockMode;
   readonly lockTtlMs?: number;
   readonly inputSchema: InputValidationSchema<TInput>;
-  readonly extractTargets?: (input: TInput) => ExtractedTargets;
+  readonly assertRuntimePermits?: (input: TInput, state: PolicyDaemonState, stage: number) => void;
+  readonly extractTargets?: (
+    input: TInput,
+    ctx?: {
+      readonly context: CallContext;
+      readonly resolveActiveBrowserUrl?: (traceId: string, pageId?: string) => string | null;
+    },
+  ) => ExtractedTargets;
+  readonly validateResolvedTargets?: (ctx: {
+    input: TInput;
+    canonicalPaths: readonly CanonicalPathResult[];
+    canonicalUrls: readonly CanonicalUrlResult[];
+    canonicalWindows: readonly CanonicalWindowMeta[];
+    trustPreset: TrustPreset;
+    stage: number;
+  }) => void;
   readonly classifyRisk: (ctx: RiskClassificationInput<TInput>) => RiskClassificationDecision;
   readonly taintOutputOnSuccess?: (params: {
     input: TInput;
     output: TOutput;
     isOutsideWorkspace: boolean;
     shell: ShellClassificationResult | null;
-  }) => { untrustedSource: string; contentToWrap?: string } | null;
+  }) => { untrustedSource: string; contentToWrap?: string; preWrappedText?: string } | null;
 }
 
 export interface Tier3GateRequest {
@@ -198,6 +214,8 @@ export interface PolicyPipelineDeps {
   readonly hasTraceGrant?: TraceGrantLookup;
   readonly snapshotHook?: SnapshotHook;
   readonly driverWindowMetaResolver?: DriverWindowMetaResolver;
+  readonly isLiveBrowserSession?: (traceId: string) => boolean;
+  readonly resolveActiveBrowserUrl?: (traceId: string, pageId?: string) => string | null;
   readonly onSpanFinalize?: (receipt: SpanFinalizeReceipt) => void;
   readonly onAuditError?: (
     err: unknown,
@@ -308,8 +326,17 @@ export class PolicyPipeline {
       let { workspace, effectivePreset } = this.resolveWorkspaceAndPreset(parsedContext);
       const effectivePolicy = this.deps.getEffectivePolicy();
       const daemonState = this.deps.getDaemonState();
+      descriptor.assertRuntimePermits?.(validatedInput, daemonState, 2);
 
-      const rawTargets = descriptor.extractTargets ? descriptor.extractTargets(validatedInput) : {};
+      const extractTargetsCtx = {
+        context: parsedContext,
+        ...(this.deps.resolveActiveBrowserUrl !== undefined
+          ? { resolveActiveBrowserUrl: this.deps.resolveActiveBrowserUrl }
+          : {}),
+      };
+      const rawTargets = descriptor.extractTargets
+        ? descriptor.extractTargets(validatedInput, extractTargetsCtx)
+        : {};
 
       // Stage 3: Target Canonicalization
       let stage3 = await this.runStage3Canonicalization(
@@ -328,6 +355,14 @@ export class PolicyPipeline {
         effectivePolicy,
         daemonState,
       );
+      descriptor.validateResolvedTargets?.({
+        input: validatedInput,
+        canonicalPaths: stage3.canonicalPaths,
+        canonicalUrls: stage3.canonicalUrls,
+        canonicalWindows: stage3.canonicalWindows,
+        trustPreset: effectivePreset,
+        stage: 4,
+      });
 
       // Stage 5: 3-Tier Policy Classifier + Taint Escalation
       let stage5 = this.runStage5Classification(
@@ -347,11 +382,13 @@ export class PolicyPipeline {
       // Stage 6: Tier-3 Approval Gate (Zero Locks Held) + Fast TOCTOU Re-Check
       if (finalTier === 3) {
         const preCanonicalPathStrings = stage3.canonicalPaths.map((p) => p.canonicalPath);
+        const preCanonicalUrlStrings = stage3.canonicalUrls.map((u) => u.href);
         const preShellCommand = stage3.shell?.ast.rawCommand ?? null;
         const preActionHash = computeApprovalActionHash({
           toolName: descriptor.toolName,
           args: validatedInput,
           canonicalPaths: preCanonicalPathStrings,
+          canonicalUrls: preCanonicalUrlStrings,
           workspaceId: parsedContext.workspace_id,
           canonicalWindows: stage3.canonicalWindows,
           trustPreset: effectivePreset,
@@ -440,15 +477,26 @@ export class PolicyPipeline {
           }
 
           // Fast Post-Approval TOCTOU Re-Check (Stages 1 state + Workspace + Stages 3-5 + action_hash drift)
+          const preWindows = stage3.canonicalWindows;
           const postState = this.deps.getDaemonState();
           this.assertDaemonRuntimePermits(descriptor, postState, 6);
+          descriptor.assertRuntimePermits?.(validatedInput, postState, 6);
           const postWorkspaceResolved = this.resolveWorkspaceAndPreset(parsedContext);
           workspace = postWorkspaceResolved.workspace;
           effectivePreset = postWorkspaceResolved.effectivePreset;
           const postPolicy = this.deps.getEffectivePolicy();
+          const postExtractCtx = {
+            context: parsedContext,
+            ...(this.deps.resolveActiveBrowserUrl !== undefined
+              ? { resolveActiveBrowserUrl: this.deps.resolveActiveBrowserUrl }
+              : {}),
+          };
+          const postRawTargets = descriptor.extractTargets
+            ? descriptor.extractTargets(validatedInput, postExtractCtx)
+            : {};
           stage3 = await this.runStage3Canonicalization(
             descriptor,
-            rawTargets,
+            postRawTargets,
             workspace,
             effectivePreset,
             parsedContext.effective_workspace_root,
@@ -460,6 +508,14 @@ export class PolicyPipeline {
             postPolicy,
             postState,
           );
+          descriptor.validateResolvedTargets?.({
+            input: validatedInput,
+            canonicalPaths: stage3.canonicalPaths,
+            canonicalUrls: stage3.canonicalUrls,
+            canonicalWindows: stage3.canonicalWindows,
+            trustPreset: effectivePreset,
+            stage: 6,
+          });
           isOutsideWorkspace = postScope.isOutsideWorkspace;
 
           stage5 = this.runStage5Classification(
@@ -491,10 +547,12 @@ export class PolicyPipeline {
           }
 
           const postCanonicalPathStrings = stage3.canonicalPaths.map((p) => p.canonicalPath);
+          const postCanonicalUrlStrings = stage3.canonicalUrls.map((u) => u.href);
           const postActionHash = computeApprovalActionHash({
             toolName: descriptor.toolName,
             args: validatedInput,
             canonicalPaths: postCanonicalPathStrings,
+            canonicalUrls: postCanonicalUrlStrings,
             workspaceId: parsedContext.workspace_id,
             canonicalWindows: stage3.canonicalWindows,
             trustPreset: effectivePreset,
@@ -504,14 +562,26 @@ export class PolicyPipeline {
             (gateDecision.approvedActionHash !== undefined &&
               gateDecision.approvedActionHash !== postActionHash)
           ) {
+            const windowDrifted = preWindows.some((preW, idx) => {
+              const postW = stage3.canonicalWindows[idx];
+              return (
+                postW === undefined ||
+                postW.hwnd !== preW.hwnd ||
+                postW.pid !== preW.pid ||
+                postW.exeNameLower !== preW.exeNameLower
+              );
+            });
             throw new PolicyGuardError(
               "POLICY_DENIED",
-              `Post-approval TOCTOU drift detected for '${descriptor.toolName}': action_hash mismatch`,
+              windowDrifted
+                ? `Post-approval TOCTOU drift detected for '${descriptor.toolName}': WINDOW_CHANGED / action_hash mismatch`
+                : `Post-approval TOCTOU drift detected for '${descriptor.toolName}': action_hash mismatch`,
               {
                 stage: 6,
                 details: {
                   expected_action_hash: preActionHash,
                   actual_action_hash: postActionHash,
+                  ...(windowDrifted ? { driver_error_code: "WINDOW_CHANGED" } : {}),
                 },
               },
             );
@@ -587,7 +657,9 @@ export class PolicyPipeline {
 
       if (ingressTag) {
         finalUntrustedSource = parsedContext.untrusted_source ?? ingressTag.untrustedSource;
-        if (ingressTag.contentToWrap !== undefined) {
+        if (ingressTag.preWrappedText !== undefined) {
+          wrappedUntrustedText = this.deps.redactor.redactText(ingressTag.preWrappedText).text;
+        } else if (ingressTag.contentToWrap !== undefined) {
           const safeContent = this.deps.redactor.redactText(ingressTag.contentToWrap).text;
           wrappedUntrustedText = tagUntrustedIngress({
             content: safeContent,
@@ -1051,6 +1123,18 @@ export class PolicyPipeline {
     }
 
     for (const url of stage3.canonicalUrls) {
+      const isAboutBlank = url.href === "about:blank";
+      if (!isAboutBlank && url.protocol !== "http" && url.protocol !== "https") {
+        throw new PolicyGuardError(
+          "BLACKLIST_DENIED",
+          `URL scheme '${url.protocol}:' is blocked by policy (only http:, https:, about:blank permitted)`,
+          {
+            stage: 4,
+            details: { protocol: url.protocol, origin: url.origin },
+          },
+        );
+      }
+
       const hit = checkDomainBlacklist(url, policy, {
         ...(daemonState.daemonPort !== undefined ? { daemonPort: daemonState.daemonPort } : {}),
       });
@@ -1064,6 +1148,17 @@ export class PolicyPipeline {
             origin: url.origin,
           },
         });
+      }
+
+      if (daemonState.localOnly && !isAboutBlank && !url.isLoopback) {
+        throw new PolicyGuardError(
+          "LOCAL_ONLY_BLOCKED",
+          `Non-loopback URL '${url.origin}' is blocked while Local-Only Mode is active`,
+          {
+            stage: 4,
+            details: { origin: url.origin },
+          },
+        );
       }
     }
 
@@ -1125,6 +1220,9 @@ export class PolicyPipeline {
       canonicalWindows: stage3.canonicalWindows,
       shell: stage3.shell,
       isOutsideWorkspace,
+      ...(this.deps.isLiveBrowserSession !== undefined
+        ? { isLiveBrowserSession: this.deps.isLiveBrowserSession(parsedContext.trace_id) }
+        : {}),
     });
 
     let baseTier: RiskTier = rawDecision.baseTier;

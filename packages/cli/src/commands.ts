@@ -496,8 +496,17 @@ export function createCliProgram(io: CliIo): Command {
       } else {
         const mode = String(statusRes.json.data?.daemon_mode ?? "unknown");
         const driver = String(statusRes.json.data?.driver_status ?? "unknown");
+        const handoff = statusRes.json.data?.active_handoff as
+          | { handoff_id?: string; state?: string; hwnd?: string }
+          | null
+          | undefined;
+        const browsersCount = Number(statusRes.json.data?.active_browsers_count ?? 0);
+        const handoffText = handoff?.handoff_id
+          ? `, handoff=${handoff.handoff_id}(${handoff.state ?? "active"})`
+          : "";
+        const browserText = browsersCount > 0 ? `, browsers=${browsersCount}` : "";
         io.stdout.write(
-          `blackveild: running (pid=${ctx.pid}, port=127.0.0.1:${ctx.port}, mode=${mode}, driver=${driver})\n`,
+          `blackveild: running (pid=${ctx.pid}, port=127.0.0.1:${ctx.port}, mode=${mode}, driver=${driver}${handoffText}${browserText})\n`,
         );
       }
     });
@@ -1182,6 +1191,121 @@ export function createCliProgram(io: CliIo): Command {
         io.stdout,
         redactor,
         `Rebuilt index: total=${res.json.data.total_memories}, enqueued=${res.json.data.enqueued_memories}, pending=${res.json.data.pending_vectors}\n`,
+      );
+    });
+
+  // 15. blackveil handoff abort
+  const handoffCmd = program
+    .command("handoff")
+    .description("Inspect or abort active foreground CURSOR_HANDOFF sessions");
+
+  handoffCmd
+    .command("abort")
+    .description("Abort an active Tier-3 CURSOR_HANDOFF and reset modifiers")
+    .option("--handoff-id <id>", "Specific handoff ID to abort")
+    .option("--reason <text>", "Reason recorded in audit log", "cli_abort")
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { handoffId?: string; reason: string; json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        aborted: boolean;
+        handoff_id: string | null;
+        released_keys: string[];
+      }>(ctx.port, ctx.token, "POST", "/api/v1/handoff/abort", {
+        ...(opts.handoffId !== undefined ? { handoff_id: opts.handoffId } : {}),
+        reason: opts.reason,
+      });
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Handoff abort failed (${res.status})`)
+            .text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      writeRedactedOutput(
+        io.stdout,
+        redactor,
+        `handoff abort: aborted=${res.json.data.aborted}, handoff_id=${res.json.data.handoff_id ?? "none"}, released_keys=${res.json.data.released_keys.join(",") || "none"}\n`,
+      );
+    });
+
+  // 16. blackveil policy show | local-only <on|off>
+  const policyCmd = program
+    .command("policy")
+    .description("Inspect effective policy, blacklists, feature flags, and local-only mode");
+
+  policyCmd
+    .command("show")
+    .description("Show active trust preset, kernel blacklist summary, and feature flags")
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        version: number;
+        default_trust_preset: string;
+        approval_ttl_ms: number;
+        local_only: boolean;
+        local_only_locked: boolean;
+        features: Record<string, boolean>;
+        kernel_immutable_summary: {
+          sensitive_paths_count: number;
+          sensitive_windows_count: number;
+          sensitive_domains_count: number;
+        };
+      }>(ctx.port, ctx.token, "GET", "/api/v1/policy");
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Policy fetch failed (${res.status})`)
+            .text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      const d = res.json.data;
+      writeRedactedOutput(
+        io.stdout,
+        redactor,
+        `policy: preset=${d.default_trust_preset}, local_only=${d.local_only}, locked=${d.local_only_locked}, kernel_rules=paths:${d.kernel_immutable_summary.sensitive_paths_count}/windows:${d.kernel_immutable_summary.sensitive_windows_count}/domains:${d.kernel_immutable_summary.sensitive_domains_count}\n`,
+      );
+    });
+
+  policyCmd
+    .command("local-only <mode>")
+    .description("Enable or disable local_only mode (on | off)")
+    .option("--json", "Output structured JSON", false)
+    .action(async (mode: string, opts: { json: boolean }) => {
+      const normalized = mode.trim().toLowerCase();
+      if (!["on", "off", "true", "false", "1", "0"].includes(normalized)) {
+        throw new Error(`Invalid local-only mode '${mode}': expected on | off`);
+      }
+      const nextLocalOnly = normalized === "on" || normalized === "true" || normalized === "1";
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        local_only: boolean;
+        local_only_locked: boolean;
+      }>(ctx.port, ctx.token, "PATCH", "/api/v1/policy/local-only", {
+        local_only: nextLocalOnly,
+      });
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(
+            res.json.error?.message ?? `Failed to update local_only (${res.status})`,
+          ).text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      writeRedactedOutput(
+        io.stdout,
+        redactor,
+        `local_only=${res.json.data.local_only} (locked=${res.json.data.local_only_locked})\n`,
       );
     });
 
