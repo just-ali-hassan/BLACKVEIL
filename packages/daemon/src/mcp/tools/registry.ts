@@ -1,6 +1,8 @@
 import { PolicyGuardError } from "@blackveil/core";
 import type { CallContext } from "@blackveil/shared";
+import { createBrowserTools } from "./browser-tools.js";
 import { createDelegationTools } from "./delegation-tools.js";
+import { createDesktopTools } from "./desktop-tools.js";
 import { createFsTools } from "./fs-tools.js";
 import { createMemoryTools } from "./memory-tools.js";
 import { createShellTools } from "./shell-tools.js";
@@ -48,6 +50,8 @@ export class McpToolRegistry {
       ...createFsTools(),
       ...createShellTools(),
       ...createSnapshotTools(),
+      ...createBrowserTools(),
+      ...createDesktopTools(),
     ];
 
     for (const tool of this.orderedTools) {
@@ -188,6 +192,15 @@ const UNTRUSTED_RAW_TEXT_KEYS = new Set([
   "text",
   "snapshot",
   "ocr_text",
+  "tree_text",
+  "nodes",
+  "lines",
+  "title",
+  "windows",
+  "untrusted_tree",
+  "untrusted_ocr",
+  "untrusted_title",
+  "untrusted_windows",
 ]);
 
 function stripUntrustedBodyFieldsForTextSummary(

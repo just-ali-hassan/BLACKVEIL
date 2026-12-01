@@ -48,6 +48,7 @@ export interface ComputeActionHashInput {
   readonly args: unknown;
   readonly canonicalPaths: readonly string[];
   readonly workspaceId: string | null;
+  readonly canonicalUrls?: readonly string[];
   readonly canonicalWindows?: readonly ActionHashWindowBinding[];
   readonly trustPreset?: TrustPreset;
 }
@@ -58,6 +59,7 @@ export interface ComputeActionHashInput {
  * - canonicalized arguments
  * - canonical target paths
  * - `workspace_id`
+ * - canonical target URLs (when non-empty)
  * - canonical window targets (`hwnd`, `exe`, `pid`, `title`)
  * - effective `trust_preset`
  */
@@ -69,6 +71,9 @@ export function computeApprovalActionHash(input: ComputeActionHashInput): string
     canonical_paths: [...input.canonicalPaths],
     workspace_id: input.workspaceId ?? null,
     trust_preset: input.trustPreset ?? null,
+    ...(input.canonicalUrls && input.canonicalUrls.length > 0
+      ? { canonical_urls: [...input.canonicalUrls] }
+      : {}),
     canonical_windows: (input.canonicalWindows ?? [])
       .map((w) => ({
         hwnd: w.hwnd,

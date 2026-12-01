@@ -41,6 +41,9 @@ export const FeatureFlagsSchema = z
   .object({
     hybrid_vector_search: z.boolean().default(false),
     git_worktree_isolation: z.boolean().default(true),
+    desktop_control: z.boolean().default(true),
+    desktop_input_handoff: z.boolean().default(true),
+    browser_control: z.boolean().default(true),
     live_browser_attach: z.boolean().default(false),
     cloud_vlm_ocr: z.boolean().default(false),
   })
@@ -91,6 +94,9 @@ export const ConfigYamlSchema = z
     features: FeatureFlagsSchema.default({
       hybrid_vector_search: false,
       git_worktree_isolation: true,
+      desktop_control: true,
+      desktop_input_handoff: true,
+      browser_control: true,
       live_browser_attach: false,
       cloud_vlm_ocr: false,
     }),

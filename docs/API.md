@@ -101,7 +101,8 @@ Every `/api/v1/*` response includes:
 | :--- | :---: | :--- |
 | `GET /healthz` | Unauth | Minimal liveness `{ ok: true, status: "up" }` (zero PID, workspace, or secret data). |
 | `GET /api/v1/health` | Web / CLI | Authenticated diagnostics: `pid`, `instance_id`, `version`, `uptime_ms`, `driver_status`, `db_status`, `ws_clients`. |
-| `GET /api/v1/status` | Web / CLI | Complete Top Bar + Banner hydration: `daemon_mode` (`active \| safe_mode \| panic_halt`), `driver_status`, `active_locks_count`, `pending_approvals_count`, `retained_dirty_worktrees_count`, `active_handoff` (nullable), `session_tokens`, `session_usd`, `local_only`, `last_panic_receipt`. |
+| `GET /api/v1/status` | Web / CLI | Complete Top Bar + Banner hydration: `daemon_mode` (`active \| safe_mode \| panic_halt`), `driver_status`, `active_locks_count`, `pending_approvals_count`, `retained_dirty_worktrees_count`, `active_handoff` (nullable), `active_browsers_count`, `session_tokens`, `session_usd`, `local_only`, `local_only_locked`, `last_panic_receipt`. |
+| `GET /api/v1/events` | Web / CLI | Authenticated loopback SSE stream emitting redacted `daemon.status`, `cursor_handoff.state` (including `driver.input_arming` and `driver.handoff_user_abort`), and `panic.triggered` events. |
 | `POST /api/v1/auth/ticket` | CLI Bearer | Mints a 256-bit single-use ticket (`30 s` TTL, RAM-only) for `blackveil ui` browser launch. |
 | `GET /auth/callback` | Unauth | Validates & atomically consumes `?ticket=...`, validates internal relative `next`, sets `HttpOnly; SameSite=Strict; Path=/` cookie bound to `instance_id`, returns `302` redirect with `Referrer-Policy: no-referrer`. |
 | `POST /api/v1/auth/session` | Unauth | Manual token unlock fallback (`{ token }`) → sets identical `HttpOnly` cookie. Rate-limited to `5 attempts/min` (`429 RATE_LIMITED`). |

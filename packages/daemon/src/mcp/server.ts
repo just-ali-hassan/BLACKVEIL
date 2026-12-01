@@ -36,6 +36,7 @@ import {
   z,
 } from "@blackveil/shared";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { DaemonBrowserManager } from "../browser-manager.js";
 import type { AgentsYaml } from "../config/schemas.js";
 import type { DaemonMode } from "../daemon.js";
 import type { DaemonLogger } from "../logging/logger.js";
@@ -49,6 +50,7 @@ import {
 import { type McpSession, McpSessionManager, normalizeMcpClientId } from "./session-manager.js";
 import { McpToolRegistry, ToolNotFoundError, ToolNotInProfileError } from "./tools/registry.js";
 import {
+  type HandoffStateUpdate,
   MCP_PROFILES,
   type McpProfile,
   type McpToolProgressEvent,
@@ -89,6 +91,9 @@ export interface McpServerDeps {
   readonly logger: DaemonLogger;
   readonly callSigKey?: Buffer;
   readonly getDriverClient: () => RustDriverRpcClient | null;
+  readonly browserManager?: DaemonBrowserManager;
+  readonly tmpDir?: string;
+  readonly onHandoffStateChange?: (update: HandoffStateUpdate) => void;
   readonly getEffectivePolicy: () => EffectivePolicy;
   readonly getLocalOnly: () => boolean;
   readonly getDaemonMode: () => DaemonMode;
@@ -889,6 +894,9 @@ export class BlackveilMcpServer {
     }
 
     this.sessionManager.deleteSession(sessionIdHeader);
+    await this.deps.browserManager
+      ?.closeTrace(existingSession.traceId, "mcp_session_deleted")
+      .catch(() => {});
 
     reply.header("Content-Type", "application/json; charset=utf-8");
     return reply.code(200).send({ ok: true, closed: true });
@@ -1076,9 +1084,17 @@ export class BlackveilMcpServer {
           getLocalOnly: this.deps.getLocalOnly,
           getDaemonMode: this.deps.getDaemonMode,
           getConfig: this.deps.getConfig,
+          getEffectivePolicy: this.deps.getEffectivePolicy,
           syncer: this.deps.syncer,
           redactor: this.deps.redactor,
           getDriverClient: this.deps.getDriverClient,
+          ...(this.deps.browserManager !== undefined
+            ? { browserManager: this.deps.browserManager }
+            : {}),
+          ...(this.deps.tmpDir !== undefined ? { tmpDir: this.deps.tmpDir } : {}),
+          ...(this.deps.onHandoffStateChange !== undefined
+            ? { onHandoffStateChange: this.deps.onHandoffStateChange }
+            : {}),
           ...(execOpts.onProgress !== undefined ? { onProgress: execOpts.onProgress } : {}),
         };
 

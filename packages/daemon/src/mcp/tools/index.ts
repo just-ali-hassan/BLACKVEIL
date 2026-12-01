@@ -1,4 +1,6 @@
+export * from "./browser-tools.js";
 export * from "./delegation-tools.js";
+export * from "./desktop-tools.js";
 export * from "./fs-tools.js";
 export * from "./memory-tools.js";
 export * from "./registry.js";

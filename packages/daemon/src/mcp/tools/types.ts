@@ -5,6 +5,7 @@ import type {
   ApprovalManager,
   ContextSyncer,
   DelegationControllerRegistry,
+  EffectivePolicy,
   EmbeddingQueue,
   ExecutorContext,
   FileLockManager,
@@ -20,10 +21,25 @@ import type {
   WorktreeManager,
 } from "@blackveil/core";
 import type { CallContext, ConfigYaml, z } from "@blackveil/shared";
+import type { DaemonBrowserManager } from "../../browser-manager.js";
 import type { DaemonMode } from "../../daemon.js";
 
 export const MCP_PROFILES = ["bridge", "coding", "operator", "full"] as const;
 export type McpProfile = (typeof MCP_PROFILES)[number];
+
+export interface ActiveHandoffInfo {
+  readonly handoff_id: string;
+  readonly hwnd: string;
+  readonly expected_pid: number;
+  readonly action_type?: string;
+  readonly state: "arming" | "active";
+  readonly arming_delay_ms: number;
+  readonly started_at: string;
+}
+
+export type HandoffStateUpdate =
+  | { readonly action: "claim"; readonly state: ActiveHandoffInfo }
+  | { readonly action: "release"; readonly handoff_id: string };
 
 export interface McpToolAnnotations {
   readOnlyHint: boolean;
@@ -58,7 +74,11 @@ export interface McpToolRuntime {
   readonly getLocalOnly: () => boolean;
   readonly getDaemonMode: () => DaemonMode;
   readonly getConfig: () => ConfigYaml;
+  readonly getEffectivePolicy?: () => EffectivePolicy;
   readonly getDriverClient: () => RustDriverRpcClient | null;
+  readonly browserManager?: DaemonBrowserManager;
+  readonly tmpDir?: string;
+  readonly onHandoffStateChange?: (update: HandoffStateUpdate) => void;
   readonly onProgress?: (event: McpToolProgressEvent) => void;
 }
 
