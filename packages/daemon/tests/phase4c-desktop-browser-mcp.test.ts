@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -1200,8 +1201,8 @@ describe("Phase 4C Checkpoint 4 — Browser MCP Perimeter & Live Headless E2E", 
 
       // Profile resides strictly inside BLACKVEIL_HOME/browser_profiles/
       const profileDir = backend?.getProfilePaths()?.profileDir ?? "";
-      expect(path.resolve(profileDir).toLowerCase()).toContain(
-        path.join(path.resolve(home), "browser_profiles").toLowerCase(),
+      expect(fsSync.realpathSync.native(profileDir).toLowerCase()).toContain(
+        path.join(fsSync.realpathSync.native(home), "browser_profiles").toLowerCase(),
       );
 
       // 2. Follow-up Tier-2 write_file right after browser_navigate (before browser_extract) escalates to Tier 3 and rejects approve_for_trace
