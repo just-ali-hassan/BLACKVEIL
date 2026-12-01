@@ -12,6 +12,10 @@
       "types": "./dist/agents/index.d.ts",
       "import": "./dist/agents/index.js"
     },
+    "./browser": {
+      "types": "./dist/browser/index.d.ts",
+      "import": "./dist/browser/index.js"
+    },
     "./rust-driver-rpc": {
       "types": "./dist/rust-driver-rpc/index.d.ts",
       "import": "./dist/rust-driver-rpc/index.js"
