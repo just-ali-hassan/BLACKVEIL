@@ -23,16 +23,24 @@ import {
   DatabaseAdapter,
   DelegationControllerRegistry,
   type EffectivePolicy,
+  type EmbeddingProvider,
+  EmbeddingQueue,
   EnvAndStoreSecretResolver,
   FileLockManager,
+  type HybridMemorySearchItem,
+  HybridMemorySearchService,
   isPathWithinRoot,
+  type MemoryRecord,
   MemoryRepository,
+  OllamaEmbeddingProvider,
+  OnnxEmbeddingProvider,
   PolicyGuardError,
   PolicyPipeline,
   PruningScheduler,
   SecretRedactionFilter,
   SnapshotManager,
   type SnapshotRecord,
+  type SqliteVecLoader,
   TraceRepository,
   toAgentHealthResultDto,
   toMcpToolPinDto,
@@ -54,6 +62,13 @@ import {
   generateId,
   LocksQuerySchema,
   McpRepinBodySchema,
+  MemoriesListQuerySchema,
+  MemoryCreateBodySchema,
+  type MemoryDto,
+  MemoryIdSchema,
+  MemoryPatchBodySchema,
+  MemorySearchQuerySchema,
+  type MemoryStatusDto,
   type SnapshotDto,
   SnapshotPinBodySchema,
   SnapshotRollbackBodySchema,
@@ -122,6 +137,8 @@ export interface StartDaemonOptions {
   callbackRateLimitPerMin?: number;
   openBrowserUrl?: BrowserUrlOpener;
   onShutdownRequested?: () => void;
+  sqliteVecLoader?: SqliteVecLoader;
+  embeddingProvider?: EmbeddingProvider;
 }
 
 function parseEnvFlag(raw: string | undefined): boolean {
@@ -188,6 +205,30 @@ function toSnapshotDto(rec: SnapshotRecord): SnapshotDto {
   };
 }
 
+function toMemoryDto(
+  rec: MemoryRecord | HybridMemorySearchItem,
+  redactor: SecretRedactionFilter,
+): MemoryDto {
+  const hybrid = rec as HybridMemorySearchItem;
+  return {
+    id: rec.id,
+    scope: rec.scope,
+    workspace_id: rec.workspaceId,
+    type: rec.type,
+    title: redactor.redactText(rec.title).text,
+    content: redactor.redactText(rec.content).text,
+    tags: redactor.redactValue([...rec.tags]).value,
+    source_agent: redactor.redactText(rec.sourceAgent).text,
+    pinned: rec.pinned,
+    ttl_expires_at: rec.ttlExpiresAt !== null ? new Date(rec.ttlExpiresAt).toISOString() : null,
+    created_at: new Date(rec.createdAt).toISOString(),
+    updated_at: new Date(rec.updatedAt).toISOString(),
+    ...(hybrid.bm25Score !== undefined ? { bm25_score: hybrid.bm25Score } : {}),
+    ...(hybrid.vecDistance !== undefined ? { vec_distance: hybrid.vecDistance } : {}),
+    ...(hybrid.rrfScore !== undefined ? { rrf_score: hybrid.rrfScore } : {}),
+  };
+}
+
 /**
  * `blackveild` — Loopback-only local governance daemon (`127.0.0.1`).
  */
@@ -206,6 +247,9 @@ export class BlackveilDaemon {
   readonly db: DatabaseAdapter;
   readonly workspaceRepo: WorkspaceRepository;
   readonly memoryRepo: MemoryRepository;
+  readonly embeddingProvider: EmbeddingProvider | null;
+  readonly embeddingQueue: EmbeddingQueue;
+  readonly hybridSearch: HybridMemorySearchService;
   readonly actionLogRepo: ActionLogRepository;
   readonly fileLockManager: FileLockManager;
   readonly snapshotManager: SnapshotManager;
@@ -251,6 +295,9 @@ export class BlackveilDaemon {
     db: DatabaseAdapter;
     workspaceRepo: WorkspaceRepository;
     memoryRepo: MemoryRepository;
+    embeddingProvider: EmbeddingProvider | null;
+    embeddingQueue: EmbeddingQueue;
+    hybridSearch: HybridMemorySearchService;
     actionLogRepo: ActionLogRepository;
     fileLockManager: FileLockManager;
     snapshotManager: SnapshotManager;
@@ -285,6 +332,9 @@ export class BlackveilDaemon {
     this.db = params.db;
     this.workspaceRepo = params.workspaceRepo;
     this.memoryRepo = params.memoryRepo;
+    this.embeddingProvider = params.embeddingProvider;
+    this.embeddingQueue = params.embeddingQueue;
+    this.hybridSearch = params.hybridSearch;
     this.actionLogRepo = params.actionLogRepo;
     this.fileLockManager = params.fileLockManager;
     this.snapshotManager = params.snapshotManager;
@@ -435,6 +485,8 @@ export class BlackveilDaemon {
       db: params.db,
       workspaceRepo: params.workspaceRepo,
       memoryRepo: params.memoryRepo,
+      hybridSearch: params.hybridSearch,
+      embeddingQueue: params.embeddingQueue,
       actionLogRepo: params.actionLogRepo,
       fileLockManager: params.fileLockManager,
       snapshotManager: params.snapshotManager,
@@ -518,6 +570,8 @@ export class BlackveilDaemon {
 
     let logger: DaemonLogger | null = null;
     let db: DatabaseAdapter | null = null;
+    let embeddingProvider: EmbeddingProvider | null = null;
+    let embeddingQueue: EmbeddingQueue | null = null;
     let driverClient: RustDriverRpcClient | null = null;
     let pruner: PruningScheduler | null = null;
     let syncer: ContextSyncer | null = null;
@@ -538,10 +592,21 @@ export class BlackveilDaemon {
         });
       }
 
+      const hybridEnabled =
+        bootstrap.config.features.hybrid_vector_search &&
+        bootstrap.config.embeddings.provider !== "none";
+
       db = await DatabaseAdapter.open({
         dbPath: bootstrap.paths.dbPath,
         backupsDir: bootstrap.paths.backupsDir,
         redactor,
+        enableVectorExtension: hybridEnabled,
+        ...(options.sqliteVecLoader !== undefined
+          ? { sqliteVecLoader: options.sqliteVecLoader }
+          : {}),
+        onVectorWarning: (msg, meta) => {
+          logger?.warn("memory.vector", msg, meta);
+        },
       });
       await hardenOwnerOnlyAcl(bootstrap.paths.dbPath, false);
 
@@ -550,6 +615,73 @@ export class BlackveilDaemon {
       const actionLogRepo = new ActionLogRepository(db);
       const fileLockManager = new FileLockManager(db);
       logger.attachActionLogRepository(actionLogRepo);
+
+      let daemonRef: BlackveilDaemon | null = null;
+      const initialLocalOnly = localOnlyLocked ? true : bootstrap.config.local_only;
+      if (options.embeddingProvider !== undefined) {
+        embeddingProvider = options.embeddingProvider;
+      } else if (bootstrap.config.embeddings.provider === "ollama") {
+        embeddingProvider = new OllamaEmbeddingProvider({
+          baseUrl: bootstrap.config.embeddings.base_url,
+          modelId: bootstrap.config.embeddings.model,
+          redactor,
+          ...(bootstrap.config.embeddings.dimensions !== undefined
+            ? { dimensions: bootstrap.config.embeddings.dimensions }
+            : {}),
+          getLocalOnly: () => daemonRef?.localOnly ?? initialLocalOnly,
+          getDaemonPort: () => daemonRef?.boundPort ?? 0,
+          onBlocked: (code, reason, url) => {
+            logger?.auditSecurity({
+              eventType: code,
+              actor: "embeddings:ollama",
+              status: "blocked",
+              level: "warn",
+              component: "memory.embeddings",
+              errorCode: code,
+              summary: reason,
+              meta: { url },
+            });
+          },
+        });
+      } else if (bootstrap.config.embeddings.provider === "onnx") {
+        embeddingProvider = new OnnxEmbeddingProvider({
+          modelId: bootstrap.config.embeddings.model,
+          allowedModelsRoot: path.join(bootstrap.paths.homeDir, "models"),
+          ...(bootstrap.config.embeddings.onnx_model_path !== undefined
+            ? { modelPath: bootstrap.config.embeddings.onnx_model_path }
+            : {}),
+          redactor,
+          ...(bootstrap.config.embeddings.dimensions !== undefined
+            ? { dimensions: bootstrap.config.embeddings.dimensions }
+            : {}),
+          getLocalOnly: () => daemonRef?.localOnly ?? initialLocalOnly,
+          onWarning: (msg, meta) => {
+            logger?.warn("memory.embeddings", msg, meta);
+          },
+        });
+      }
+
+      embeddingQueue = new EmbeddingQueue({
+        db,
+        vectorIndex: db.vectorIndex,
+        provider: embeddingProvider,
+        batchSize: bootstrap.config.embeddings.batch_size,
+        debounceMs: bootstrap.config.embeddings.debounce_ms,
+        maxQueueSize: bootstrap.config.embeddings.max_queue_size,
+        onError: (err, ctx) => {
+          logger?.warn("memory.embeddings", `Embedding worker error (${ctx})`, {
+            error_message: err instanceof Error ? err.message : String(err),
+          });
+        },
+      });
+
+      const hybridSearch = new HybridMemorySearchService({
+        db,
+        memoryRepo,
+        vectorIndex: db.vectorIndex,
+        getProvider: () => embeddingProvider,
+        queryTimeoutMs: bootstrap.config.embeddings.query_timeout_ms,
+      });
 
       const snapshotManager = new SnapshotManager(db, {
         snapshotsDir: bootstrap.paths.snapshotsDir,
@@ -614,7 +746,6 @@ export class BlackveilDaemon {
       });
       app = fastifyApp;
 
-      let daemonRef: BlackveilDaemon | null = null;
       const toastBridge = new ApprovalToastBridge({
         approvalManager,
         authService,
@@ -640,6 +771,9 @@ export class BlackveilDaemon {
         db,
         workspaceRepo,
         memoryRepo,
+        embeddingProvider,
+        embeddingQueue,
+        hybridSearch,
         actionLogRepo,
         fileLockManager,
         snapshotManager,
@@ -714,6 +848,9 @@ export class BlackveilDaemon {
         throw new Error("Failed to resolve bound loopback TCP port");
       }
       daemon.boundPort = addr.port;
+      if (daemon.embeddingQueue.isActive()) {
+        daemon.embeddingQueue.notifyEnqueued();
+      }
 
       await writeDaemonDiscoveryFile(bootstrap.paths.daemonJsonPath, {
         pid: process.pid,
@@ -734,6 +871,8 @@ export class BlackveilDaemon {
       return daemon;
     } catch (err) {
       await app?.close().catch(() => {});
+      await embeddingQueue?.close().catch(() => {});
+      await Promise.resolve(embeddingProvider?.dispose?.()).catch(() => {});
       await driverClient?.shutdown(1_000).catch(() => {});
       await pruner?.stop().catch(() => {});
       await syncer?.dispose().catch(() => {});
@@ -961,6 +1100,14 @@ export class BlackveilDaemon {
 
     // 2. Authenticated diagnostics
     this.app.get("/api/v1/health", async (request) => {
+      const queueStats = this.embeddingQueue.getStats();
+      const vecStatus = this.db.vectorIndex.getStatus();
+      const hybridReady =
+        this.config.features.hybrid_vector_search &&
+        vecStatus.loaded &&
+        this.embeddingProvider !== null &&
+        this.embeddingProvider.providerName !== "none";
+
       return buildSuccessEnvelope(request, {
         pid: process.pid,
         instance_id: this.instanceId,
@@ -969,6 +1116,9 @@ export class BlackveilDaemon {
         driver_status: this.driverStatus,
         db_status: this.db.isClosed ? "closed" : "ok",
         ws_clients: 0,
+        memory_search_mode: hybridReady ? ("hybrid" as const) : ("fts_only" as const),
+        sqlite_vec_loaded: vecStatus.loaded,
+        pending_vectors: queueStats.totalUnfinished,
       });
     });
 
@@ -1772,6 +1922,276 @@ export class BlackveilDaemon {
       const updated = await this.worktreeManager.discardWorktree(idParse.data, actor);
       return buildSuccessEnvelope(request, toWorktreeDto(updated));
     });
+
+    // 13. Shared Memory, Hybrid RRF Search & Vector Status/Rebuild (Phase 3C)
+    this.app.get("/api/v1/memories", async (request) => {
+      const queryParse = MemoriesListQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid memories query: ${queryParse.error.message}`,
+        );
+      }
+
+      const result = this.memoryRepo.list({
+        ...(queryParse.data.scope !== undefined ? { scope: queryParse.data.scope } : {}),
+        ...(queryParse.data.workspace_id !== undefined
+          ? { workspaceId: queryParse.data.workspace_id }
+          : {}),
+        ...(queryParse.data.type !== undefined ? { type: queryParse.data.type } : {}),
+        ...(queryParse.data.pinned !== undefined ? { pinned: queryParse.data.pinned } : {}),
+        ...(queryParse.data.source_agent !== undefined
+          ? { sourceAgent: queryParse.data.source_agent }
+          : {}),
+        ...(queryParse.data.cursor !== undefined ? { cursor: queryParse.data.cursor } : {}),
+        limit: queryParse.data.limit,
+      });
+
+      const items = result.items.map((rec) => toMemoryDto(rec, this.redactor));
+      return buildSuccessEnvelope(
+        request,
+        {
+          items,
+          count: items.length,
+        },
+        { hasMore: result.hasMore, nextCursor: result.nextCursor },
+      );
+    });
+
+    this.app.get("/api/v1/memories/search", async (request) => {
+      const queryParse = MemorySearchQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid memory search query: ${queryParse.error.message}`,
+        );
+      }
+
+      const res = await this.hybridSearch.search({
+        query: queryParse.data.q,
+        ...(queryParse.data.scope !== undefined ? { scope: queryParse.data.scope } : {}),
+        ...(queryParse.data.workspace_id !== undefined
+          ? { workspaceId: queryParse.data.workspace_id }
+          : {}),
+        ...(queryParse.data.type !== undefined ? { type: queryParse.data.type } : {}),
+        ...(queryParse.data.pinned !== undefined ? { pinned: queryParse.data.pinned } : {}),
+        ...(queryParse.data.source_agent !== undefined
+          ? { sourceAgent: queryParse.data.source_agent }
+          : {}),
+        ...(queryParse.data.cursor !== undefined ? { cursor: queryParse.data.cursor } : {}),
+        limit: queryParse.data.limit,
+      });
+
+      const items = res.items.map((rec) => toMemoryDto(rec, this.redactor));
+      return buildSuccessEnvelope(
+        request,
+        {
+          items,
+          count: items.length,
+          mode: res.mode,
+          search_mode: res.search_mode,
+          fallback_reason: res.fallback_reason,
+          latency_ms: res.latency_ms,
+          pending_vectors: res.pending_vectors,
+        },
+        { hasMore: res.hasMore, nextCursor: res.nextCursor },
+      );
+    });
+
+    this.app.get("/api/v1/memories/status", async (request) => {
+      const status = await this.getMemoryStatus();
+      return buildSuccessEnvelope(request, status);
+    });
+
+    this.app.get("/api/v1/memories/:id", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = MemoryIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid memory ID format: ${id}`);
+      }
+      const record = this.memoryRepo.getById(idParse.data);
+      if (!record) {
+        throw new HttpApiError("NOT_FOUND", `Memory not found: ${idParse.data}`);
+      }
+      return buildSuccessEnvelope(request, { memory: toMemoryDto(record, this.redactor) });
+    });
+
+    this.app.post("/api/v1/memories", async (request) => {
+      const bodyParse = MemoryCreateBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid memory create payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const workspaceId =
+        bodyParse.data.scope === "global" ? null : (bodyParse.data.workspace_id ?? null);
+      if (workspaceId !== null && !this.workspaceRepo.getById(workspaceId)) {
+        throw new HttpApiError("NOT_FOUND", `Workspace not found: ${workspaceId}`);
+      }
+
+      const ttlExpiresAt =
+        bodyParse.data.ttl_ms !== undefined ? Date.now() + bodyParse.data.ttl_ms : null;
+
+      const created = this.memoryRepo.create({
+        scope: bodyParse.data.scope,
+        workspaceId,
+        type: bodyParse.data.type,
+        title: bodyParse.data.title,
+        content: bodyParse.data.content,
+        tags: bodyParse.data.tags,
+        sourceAgent: bodyParse.data.source_agent,
+        pinned: bodyParse.data.pinned,
+        ttlExpiresAt,
+      });
+
+      if (workspaceId !== null) {
+        this.syncer.scheduleSync(workspaceId);
+      }
+      this.embeddingQueue.notifyEnqueued();
+
+      return buildSuccessEnvelope(request, { memory: toMemoryDto(created, this.redactor) });
+    });
+
+    this.app.patch("/api/v1/memories/:id", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = MemoryIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid memory ID format: ${id}`);
+      }
+      const bodyParse = MemoryPatchBodySchema.safeParse(request.body ?? {});
+      if (!bodyParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid memory patch payload: ${bodyParse.error.message}`,
+        );
+      }
+
+      const existing = this.memoryRepo.getById(idParse.data);
+      if (!existing) {
+        throw new HttpApiError("NOT_FOUND", `Memory not found: ${idParse.data}`);
+      }
+
+      const ttlExpiresAt =
+        bodyParse.data.ttl_ms === undefined
+          ? undefined
+          : bodyParse.data.ttl_ms === null
+            ? null
+            : Date.now() + bodyParse.data.ttl_ms;
+
+      const updated = this.memoryRepo.update(idParse.data, {
+        ...(bodyParse.data.title !== undefined ? { title: bodyParse.data.title } : {}),
+        ...(bodyParse.data.content !== undefined ? { content: bodyParse.data.content } : {}),
+        ...(bodyParse.data.tags !== undefined ? { tags: bodyParse.data.tags } : {}),
+        ...(bodyParse.data.type !== undefined ? { type: bodyParse.data.type } : {}),
+        ...(bodyParse.data.pinned !== undefined ? { pinned: bodyParse.data.pinned } : {}),
+        ...(ttlExpiresAt !== undefined ? { ttlExpiresAt } : {}),
+      });
+
+      if (updated.workspaceId !== null) {
+        this.syncer.scheduleSync(updated.workspaceId);
+      }
+      if (updated.contentHash !== existing.contentHash) {
+        this.embeddingQueue.notifyEnqueued();
+      }
+
+      return buildSuccessEnvelope(request, { memory: toMemoryDto(updated, this.redactor) });
+    });
+
+    this.app.delete("/api/v1/memories/:id", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = MemoryIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid memory ID format: ${id}`);
+      }
+
+      const existing = this.memoryRepo.getById(idParse.data);
+      if (!existing) {
+        throw new HttpApiError("NOT_FOUND", `Memory not found: ${idParse.data}`);
+      }
+
+      const actor = request.bvContext.authMode === "session" ? "web:memory" : "cli:memory";
+      const deleted = this.memoryRepo.delete(idParse.data, actor, "user");
+      if (deleted && existing.workspaceId !== null) {
+        this.syncer.scheduleSync(existing.workspaceId);
+      }
+
+      return buildSuccessEnvelope(request, { deleted, id: idParse.data });
+    });
+
+    this.app.post("/api/v1/db/rebuild-index", async (request) => {
+      requireCliBearer(request);
+      const { totalMemories } = this.memoryRepo.rebuildFtsIndex();
+      const { enqueued, backpressured } = this.embeddingQueue.enqueueMissingMemories(true);
+      const queueStats = this.embeddingQueue.getStats();
+
+      return buildSuccessEnvelope(request, {
+        fts_rebuilt: true,
+        total_memories: totalMemories,
+        enqueued_memories: enqueued,
+        pending_vectors: queueStats.totalUnfinished,
+        backpressured,
+      });
+    });
+  }
+
+  async getMemoryStatus(): Promise<MemoryStatusDto> {
+    const vecStatus = this.db.vectorIndex.getStatus();
+    const queueStats = this.embeddingQueue.getStats();
+    const totalMemories = this.memoryRepo.countTotalMemories();
+
+    const providerHealth = this.embeddingProvider
+      ? await this.embeddingProvider.healthCheck()
+      : {
+          status: "unavailable" as const,
+          provider: "none" as const,
+          modelId: this.config.embeddings.model,
+          dimensions: null,
+          reason: "Embedding provider disabled (provider=none)",
+          latencyMs: 0,
+        };
+
+    const hybridEnabled =
+      this.config.features.hybrid_vector_search && this.config.embeddings.provider !== "none";
+    const hybridReady =
+      hybridEnabled &&
+      vecStatus.loaded &&
+      this.embeddingProvider !== null &&
+      this.embeddingProvider.providerName !== "none" &&
+      providerHealth.status === "ready";
+
+    let fallbackReason: string | null = null;
+    if (!hybridEnabled) {
+      fallbackReason = "hybrid_vector_search_disabled";
+    } else if (!vecStatus.loaded) {
+      fallbackReason = vecStatus.loadReason ?? "sqlite_vec_unavailable";
+    } else if (providerHealth.status !== "ready") {
+      fallbackReason = providerHealth.reason ?? "provider_unavailable";
+    }
+
+    return {
+      search_mode: hybridReady ? "hybrid" : "fts_only",
+      mode: hybridReady ? "hybrid_rrf" : "fts5_only",
+      hybrid_enabled: hybridEnabled,
+      sqlite_vec_loaded: vecStatus.loaded,
+      fallback_reason: fallbackReason,
+      provider: providerHealth.provider,
+      model: providerHealth.modelId,
+      dimensions: vecStatus.dimensions ?? providerHealth.dimensions,
+      provider_health: {
+        status: providerHealth.status,
+        provider: providerHealth.provider,
+        model_id: providerHealth.modelId,
+        dimensions: providerHealth.dimensions,
+        reason: providerHealth.reason,
+        latency_ms: providerHealth.latencyMs,
+      },
+      total_memories: totalMemories,
+      indexed_vectors: vecStatus.indexedVectors,
+      pending_vectors: queueStats.totalUnfinished,
+      failed_vectors: queueStats.failedJobs,
+    };
   }
 
   /**
@@ -1804,6 +2224,8 @@ export class BlackveilDaemon {
     this.mcpServer.dispose();
     this.authService.dispose();
     await this.app.close().catch(() => {});
+    await this.embeddingQueue.close().catch(() => {});
+    await Promise.resolve(this.embeddingProvider?.dispose?.()).catch(() => {});
     await this.syncer.dispose().catch(() => {});
     await this.pruner.stop().catch(() => {});
 

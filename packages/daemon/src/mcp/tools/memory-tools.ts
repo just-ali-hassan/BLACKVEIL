@@ -1,4 +1,4 @@
-import { PolicyGuardError } from "@blackveil/core";
+import { PolicyGuardError, type SecretRedactionFilter } from "@blackveil/core";
 import { MemoryIdSchema, WorkspaceIdSchema, z } from "@blackveil/shared";
 import { buildMcpInputJsonSchema, type McpToolDefinition } from "./types.js";
 
@@ -55,35 +55,42 @@ const MemoryDeleteInputSchema = z
 
 type MemoryDeleteInput = z.infer<typeof MemoryDeleteInputSchema>;
 
-function formatMemoryDto(rec: {
-  id: string;
-  scope: string;
-  workspaceId: string | null;
-  type: string;
-  title: string;
-  content: string;
-  tags: string[];
-  sourceAgent: string;
-  pinned: boolean;
-  ttlExpiresAt: number | null;
-  createdAt: number;
-  updatedAt: number;
-  bm25Score?: number;
-}) {
+function formatMemoryDto(
+  rec: {
+    id: string;
+    scope: string;
+    workspaceId: string | null;
+    type: string;
+    title: string;
+    content: string;
+    tags: string[];
+    sourceAgent: string;
+    pinned: boolean;
+    ttlExpiresAt: number | null;
+    createdAt: number;
+    updatedAt: number;
+    bm25Score?: number;
+    vecDistance?: number;
+    rrfScore?: number;
+  },
+  redactor: SecretRedactionFilter,
+) {
   return {
     id: rec.id,
     scope: rec.scope,
     workspace_id: rec.workspaceId,
     type: rec.type,
-    title: rec.title,
-    content: rec.content,
-    tags: rec.tags,
-    source_agent: rec.sourceAgent,
+    title: redactor.redactText(rec.title).text,
+    content: redactor.redactText(rec.content).text,
+    tags: redactor.redactValue([...rec.tags]).value,
+    source_agent: redactor.redactText(rec.sourceAgent).text,
     pinned: rec.pinned,
     ttl_expires_at: rec.ttlExpiresAt !== null ? new Date(rec.ttlExpiresAt).toISOString() : null,
     created_at: new Date(rec.createdAt).toISOString(),
     updated_at: new Date(rec.updatedAt).toISOString(),
     ...(rec.bm25Score !== undefined ? { bm25_score: rec.bm25Score } : {}),
+    ...(rec.vecDistance !== undefined ? { vec_distance: rec.vecDistance } : {}),
+    ...(rec.rrfScore !== undefined ? { rrf_score: rec.rrfScore } : {}),
   };
 }
 
@@ -115,27 +122,61 @@ export function createMemoryTools(): McpToolDefinition[] {
       }),
     },
     execute: async (execCtx, runtime) => {
-      const targetWorkspaceId =
-        execCtx.input.workspace_id ??
-        (execCtx.input.scope === "global" ? null : execCtx.context.workspace_id);
-      const res = runtime.memoryRepo.search({
+      const isBound = execCtx.context.workspace_id !== null;
+      let effectiveScope = execCtx.input.scope;
+      let targetWorkspaceId: string | null = null;
+
+      if (!isBound) {
+        if (execCtx.input.scope === "workspace" || execCtx.input.workspace_id !== undefined) {
+          throw new PolicyGuardError(
+            "POLICY_DENIED",
+            "Unbound MCP session cannot search workspace-scoped memories (use scope='global' or bind a workspace)",
+            { stage: 8 },
+          );
+        }
+        effectiveScope = "global";
+        targetWorkspaceId = null;
+      } else if (execCtx.input.scope === "global") {
+        if (execCtx.input.workspace_id !== undefined) {
+          throw new PolicyGuardError(
+            "VALIDATION_ERROR",
+            "Global memory_search must not specify workspace_id",
+            { stage: 8 },
+          );
+        }
+        effectiveScope = "global";
+        targetWorkspaceId = null;
+      } else {
+        targetWorkspaceId = execCtx.input.workspace_id ?? execCtx.context.workspace_id;
+      }
+
+      const searchOpts = {
         query: execCtx.input.query,
-        ...(execCtx.input.scope !== undefined ? { scope: execCtx.input.scope } : {}),
+        ...(effectiveScope !== undefined ? { scope: effectiveScope } : {}),
         ...(targetWorkspaceId !== null ? { workspaceId: targetWorkspaceId } : {}),
         ...(execCtx.input.type !== undefined ? { type: execCtx.input.type } : {}),
         ...(execCtx.input.pinned !== undefined ? { pinned: execCtx.input.pinned } : {}),
         ...(execCtx.input.cursor !== undefined ? { cursor: execCtx.input.cursor } : {}),
         limit: execCtx.input.limit,
-      });
+      };
+
+      const res = runtime.hybridSearch
+        ? await runtime.hybridSearch.search(searchOpts)
+        : {
+            ...runtime.memoryRepo.search(searchOpts),
+            pending_vectors: 0,
+          };
 
       return {
-        items: res.items.map(formatMemoryDto),
+        items: res.items.map((item) => formatMemoryDto(item, runtime.redactor)),
         count: res.items.length,
         has_more: res.hasMore,
         next_cursor: res.nextCursor,
         mode: res.mode,
+        search_mode: res.search_mode,
         fallback_reason: res.fallback_reason,
         latency_ms: res.latency_ms,
+        pending_vectors: res.pending_vectors,
       };
     },
   };
@@ -205,9 +246,10 @@ export function createMemoryTools(): McpToolDefinition[] {
       if (workspaceId !== null) {
         runtime.syncer.scheduleSync(workspaceId);
       }
+      runtime.embeddingQueue?.notifyEnqueued();
 
       return {
-        memory: formatMemoryDto(created),
+        memory: formatMemoryDto(created, runtime.redactor),
       };
     },
   };
@@ -244,7 +286,7 @@ export function createMemoryTools(): McpToolDefinition[] {
         });
       }
       return {
-        memory: formatMemoryDto(record),
+        memory: formatMemoryDto(record, runtime.redactor),
       };
     },
   };

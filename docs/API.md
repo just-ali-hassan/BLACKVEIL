@@ -125,7 +125,8 @@ Every `/api/v1/*` response includes:
 | Method & Path | Auth | Contract & Key Notes |
 | :--- | :---: | :--- |
 | `GET /api/v1/memories` | Web / CLI | Keyset paginated (`?cursor&limit&scope&workspace_id&type&pinned&source_agent`). |
-| `GET /api/v1/memories/search` | Web / CLI | Runs FTS5 / Hybrid RRF (`?q&scope&workspace_id&type&pinned&source_agent&limit`), returning `{ items, mode: "hybrid_rrf" \| "fts5_only", fallback_reason, latency_ms, pending_vectors }`. |
+| `GET /api/v1/memories/search` | Web / CLI | Runs FTS5 / Hybrid RRF (`?q&scope&workspace_id&type&pinned&source_agent&cursor&limit`), returning `{ items, count, mode: "hybrid_rrf" \| "fts5_only", search_mode: "hybrid" \| "fts_only", fallback_reason, latency_ms, pending_vectors }`. |
+| `GET /api/v1/memories/status` | Web / CLI | Returns authenticated embedding provider health, `sqlite-vec` load state, `search_mode`, `dimensions`, `indexed_vectors`, `pending_vectors`, and `failed_vectors`. |
 | `GET /api/v1/memories/:id` | Web / CLI | Fetches full memory record for Detail Drawer deep-links and CLI inspection. |
 | `POST /api/v1/memories` | Web / CLI | Creates durable memory (runs Secret Redaction Filter pre-write, updates FTS5, enqueues `embedding_jobs`). |
 | `PATCH /api/v1/memories/:id` | Web / CLI | Updates `title`, `content`, `tags`, `type`, `pinned`, or `ttl_expires_at` (re-runs redaction & vector queue if content changed). |

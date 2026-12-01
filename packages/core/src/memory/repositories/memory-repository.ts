@@ -35,6 +35,7 @@ export interface MemorySearchResult {
   hasMore: boolean;
   nextCursor: string | null;
   mode: "fts5_only";
+  search_mode: "fts_only";
   fallback_reason: "vector_index_disabled" | "empty_query";
   latency_ms: number;
 }
@@ -366,6 +367,18 @@ export class MemoryRepository {
           id,
         );
 
+      if (patch.type !== undefined && patch.type !== existing.type) {
+        this.db.vectorIndex.updateMemoryType({
+          memorySeq: existing.seq,
+          memoryId: existing.id,
+          contentHash: nextHash,
+          scope: existing.scope,
+          workspaceId: existing.workspaceId,
+          nextType,
+          now,
+        });
+      }
+
       if (nextHash !== existing.contentHash) {
         this.db
           .prepare(
@@ -445,6 +458,15 @@ export class MemoryRepository {
           .get() !== undefined;
       if (hasVecTable) {
         this.db.prepare("DELETE FROM vec_memories WHERE memory_seq = ?").run(existing.seq);
+      }
+      const hasVecMetaTable =
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_memories_meta' LIMIT 1",
+          )
+          .get() !== undefined;
+      if (hasVecMetaTable) {
+        this.db.prepare("DELETE FROM vec_memories_meta WHERE memory_seq = ?").run(existing.seq);
       }
 
       const receiptMeta = JSON.stringify({
@@ -590,6 +612,7 @@ export class MemoryRepository {
         hasMore: false,
         nextCursor: null,
         mode: "fts5_only",
+        search_mode: "fts_only",
         fallback_reason: "empty_query",
         latency_ms: Math.max(0, Math.round(performance.now() - t0)),
       };
@@ -673,9 +696,31 @@ export class MemoryRepository {
       hasMore,
       nextCursor,
       mode: "fts5_only",
+      search_mode: "fts_only",
       fallback_reason: "vector_index_disabled",
       latency_ms: Math.max(0, Math.round(performance.now() - t0)),
     };
+  }
+
+  /**
+   * Rebuilds external-content `memories_fts` index and returns total durable memories count.
+   */
+  rebuildFtsIndex(): { totalMemories: number } {
+    return this.db.transaction(() => {
+      this.db.raw.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild');");
+      const row = this.db
+        .prepare<[], { cnt: number }>("SELECT COUNT(*) AS cnt FROM memories")
+        .get();
+      return { totalMemories: row?.cnt ?? 0 };
+    });
+  }
+
+  /**
+   * Returns total durable memories count (for status/telemetry endpoints).
+   */
+  countTotalMemories(): number {
+    const row = this.db.prepare<[], { cnt: number }>("SELECT COUNT(*) AS cnt FROM memories").get();
+    return row?.cnt ?? 0;
   }
 
   private recordRedactionEvent(

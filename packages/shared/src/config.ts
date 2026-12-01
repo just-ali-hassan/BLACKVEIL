@@ -71,12 +71,22 @@ export const ConfigYamlSchema = z
         provider: z.enum(["ollama", "onnx", "none"]).default("ollama"),
         model: z.string().min(1).default("nomic-embed-text"),
         base_url: z.string().url().default("http://127.0.0.1:11434"),
+        onnx_model_path: z.string().min(1).optional(),
+        dimensions: z.number().int().positive().max(8192).optional(),
+        batch_size: z.number().int().min(1).max(128).default(16),
+        debounce_ms: z.number().int().min(0).max(30_000).default(250),
+        max_queue_size: z.number().int().min(1).max(10_000).default(500),
+        query_timeout_ms: z.number().int().min(10).max(10_000).default(120),
       })
       .strict()
       .default({
         provider: "ollama",
         model: "nomic-embed-text",
         base_url: "http://127.0.0.1:11434",
+        batch_size: 16,
+        debounce_ms: 250,
+        max_queue_size: 500,
+        query_timeout_ms: 120,
       }),
     features: FeatureFlagsSchema.default({
       hybrid_vector_search: false,
