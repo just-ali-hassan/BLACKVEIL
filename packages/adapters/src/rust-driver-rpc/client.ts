@@ -1,7 +1,38 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { SecretRedactionFilter } from "@blackveil/core";
+import {
+  CaptureWindowOcrParamsSchema,
+  CaptureWindowOcrResultSchema,
+  CaptureWindowPngTmpParamsSchema,
+  CaptureWindowPngTmpResultSchema,
+  DESKTOP_LIMITS,
+  DRIVER_DESKTOP_RPC_CODE_MAP,
+  GetWindowMetaParamsSchema,
+  InputAbortParamsSchema,
+  InputAbortResultSchema,
+  InputActionParamsSchema,
+  InputArmingNotificationSchema,
+  InputHandoffParamsSchema,
+  InputHandoffResultSchema,
+  InspectTreeParamsSchema,
+  InspectTreeResultSchema,
+  InvokePatternParamsSchema,
+  ListWindowsParamsSchema,
+  ListWindowsResultSchema,
+  ScreenCaptureParamsSchema,
+  ScreenCaptureResultSchema,
+  ScreenOcrParamsSchema,
+  StartHandoffMonitorParamsSchema,
+  StartHandoffMonitorResultSchema,
+  StopHandoffMonitorParamsSchema,
+  WindowMetaSchema,
+} from "@blackveil/shared";
 import { type ResolveDriverBinaryOptions, resolveDriverBinary } from "./resolver.js";
 import {
+  type CaptureWindowOcrParams,
+  type CaptureWindowOcrResult,
+  type CaptureWindowPngTmpParams,
+  type CaptureWindowPngTmpResult,
   DRIVER_MAX_FRAME_BYTES,
   DRIVER_PROTOCOL_VERSION,
   DRIVER_STDERR_MAX_LINE_BYTES,
@@ -15,13 +46,25 @@ import {
   type DriverStderrRecord,
   DriverTimeoutError,
   DriverUnavailableError,
+  type GetWindowMetaParams,
   type HandoffUserAbortNotification,
   type HotkeyRegisterParams,
   type HotkeyRegisterResult,
+  type InputAbortParams,
+  type InputAbortResult,
+  type InputActionParams,
+  type InputArmingNotification,
+  type InputHandoffParams,
+  type InputHandoffResult,
+  type InspectTreeParams,
+  type InspectTreeResult,
+  type InvokePatternParams,
   type JobExitedNotification,
   type JsonRpcNotificationFrame,
   type JsonRpcResponseFrame,
   type KillTriggeredNotification,
+  type ListWindowsParams,
+  type ListWindowsResult,
   type OkResult,
   type ProcKillAllParams,
   type ProcKillAllResult,
@@ -34,16 +77,23 @@ import {
   type ProcWriteStdinParams,
   type ProcWriteStdinResult,
   type ResetModifiersResult,
+  type ScreenCaptureParams,
+  type ScreenCaptureResult,
+  type ScreenOcrParams,
   type SecretDeleteParams,
   type SecretDeleteResult,
   type SecretGetParams,
   type SecretGetResult,
   type SecretListKeysResult,
   type SecretSetParams,
+  type StartHandoffMonitorParams,
+  type StartHandoffMonitorResult,
+  type StopHandoffMonitorParams,
   type ToastActionNotification,
   type ToastDismissParams,
   type ToastShowApprovalParams,
   type ToastShowApprovalResult,
+  type WindowMeta,
 } from "./types.js";
 
 const DEFAULT_PING_INTERVAL_MS = 5_000;
@@ -55,6 +105,7 @@ const DEFAULT_BASE_BACKOFF_MS = 250;
 const DEFAULT_RPC_TIMEOUT_MS = 5_000;
 const KILL_RPC_TIMEOUT_MS = 2_000;
 const CAPTURE_RPC_TIMEOUT_MS = 10_000;
+const HANDOFF_RPC_TIMEOUT_MS = 15_000;
 
 export interface DriverEventMap {
   kill_triggered: KillTriggeredNotification;
@@ -62,9 +113,15 @@ export interface DriverEventMap {
   proc_output: ProcOutputNotification;
   job_exited: JobExitedNotification;
   handoff_user_abort: HandoffUserAbortNotification;
+  input_arming: InputArmingNotification;
   status_changed: { status: DriverClientStatus; reason?: string };
   safe_mode: { reason: string; restartsInWindow: number };
   error: Error;
+}
+
+export interface HandoffCallOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export type DriverEventName = keyof DriverEventMap;
@@ -102,8 +159,12 @@ function getMethodTimeoutMs(method: string, overrideMs?: number): number {
     return overrideMs;
   }
   if (method === "driver.ping") return DEFAULT_PING_TIMEOUT_MS;
-  if (method === "proc.kill_job" || method === "proc.kill_all") return KILL_RPC_TIMEOUT_MS;
-  if (method.startsWith("capture.")) return CAPTURE_RPC_TIMEOUT_MS;
+  if (method === "proc.kill_job" || method === "proc.kill_all" || method === "input.abort") {
+    return KILL_RPC_TIMEOUT_MS;
+  }
+  if (method.startsWith("capture.") || method.startsWith("screen.")) return CAPTURE_RPC_TIMEOUT_MS;
+  if (method === "input.handoff") return HANDOFF_RPC_TIMEOUT_MS;
+  if (method === "uia.inspect_tree") return CAPTURE_RPC_TIMEOUT_MS;
   return DEFAULT_RPC_TIMEOUT_MS;
 }
 
@@ -165,6 +226,7 @@ export class RustDriverRpcClient {
     proc_output: new Set(),
     job_exited: new Set(),
     handoff_user_abort: new Set(),
+    input_arming: new Set(),
     status_changed: new Set(),
     safe_mode: new Set(),
     error: new Set(),
@@ -211,8 +273,170 @@ export class RustDriverRpcClient {
   };
 
   readonly input = {
+    startHandoffMonitor: async (
+      params: StartHandoffMonitorParams,
+      timeoutMs?: number,
+    ): Promise<StartHandoffMonitorResult> => {
+      const parsed = StartHandoffMonitorParamsSchema.parse(params);
+      const effectiveArming = Math.max(
+        parsed.arming_delay_ms ?? DESKTOP_LIMITS.MIN_HANDOFF_ARMING_DELAY_MS,
+        DESKTOP_LIMITS.MIN_HANDOFF_ARMING_DELAY_MS,
+      );
+      const raw = await this.call<StartHandoffMonitorResult>(
+        "input.start_handoff_monitor",
+        parsed,
+        timeoutMs ?? effectiveArming + 3_000,
+      );
+      return this.parseSchema("input.start_handoff_monitor", StartHandoffMonitorResultSchema, raw);
+    },
+    sendAction: async (params: InputActionParams, timeoutMs?: number): Promise<OkResult> => {
+      const parsed = InputActionParamsSchema.parse(params);
+      return this.call<OkResult>("input.send_action", parsed, timeoutMs);
+    },
+    stopHandoffMonitor: async (
+      params: StopHandoffMonitorParams,
+      timeoutMs?: number,
+    ): Promise<OkResult> => {
+      const parsed = StopHandoffMonitorParamsSchema.parse(params);
+      return this.call<OkResult>("input.stop_handoff_monitor", parsed, timeoutMs);
+    },
+    handoff: async (
+      params: InputHandoffParams,
+      options?: HandoffCallOptions,
+    ): Promise<InputHandoffResult> => {
+      const parsed = InputHandoffParamsSchema.parse(params);
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new Error(
+          this.redactor.redactText(
+            `CURSOR_HANDOFF '${parsed.handoff_id}' aborted prior to dispatch`,
+          ).text,
+        );
+      }
+
+      const effectiveArming = Math.max(
+        parsed.arming_delay_ms ?? DESKTOP_LIMITS.MIN_HANDOFF_ARMING_DELAY_MS,
+        DESKTOP_LIMITS.MIN_HANDOFF_ARMING_DELAY_MS,
+      );
+      const effectiveTimeout =
+        options?.timeoutMs ??
+        Math.max(
+          parsed.timeout_ms ?? DESKTOP_LIMITS.DEFAULT_HANDOFF_TIMEOUT_MS,
+          effectiveArming + 2_000,
+        );
+
+      let onAbort: (() => void) | null = null;
+      const rpcPromise = this.call<InputHandoffResult>("input.handoff", parsed, effectiveTimeout);
+
+      const racePromise = signal
+        ? new Promise<InputHandoffResult>((resolve, reject) => {
+            onAbort = () => {
+              void this.call<InputAbortResult>("input.abort", {
+                handoff_id: parsed.handoff_id,
+                reason: "abort_signal",
+              }).catch(() => {});
+              reject(
+                new Error(
+                  this.redactor.redactText(
+                    `CURSOR_HANDOFF '${parsed.handoff_id}' aborted via AbortSignal`,
+                  ).text,
+                ),
+              );
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            rpcPromise.then(resolve, reject);
+          })
+        : rpcPromise;
+
+      try {
+        const raw = await racePromise;
+        return this.parseSchema("input.handoff", InputHandoffResultSchema, raw);
+      } finally {
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+    },
+    abort: async (params: InputAbortParams = {}, timeoutMs?: number): Promise<InputAbortResult> => {
+      const parsed = InputAbortParamsSchema.parse(params);
+      const raw = await this.call<InputAbortResult>("input.abort", parsed, timeoutMs);
+      return this.parseSchema("input.abort", InputAbortResultSchema, raw);
+    },
     resetModifiers: (timeoutMs?: number): Promise<ResetModifiersResult> =>
       this.call<ResetModifiersResult>("input.reset_modifiers", {}, timeoutMs),
+  };
+
+  readonly uia = {
+    listWindows: async (
+      params: ListWindowsParams = {},
+      timeoutMs?: number,
+    ): Promise<ListWindowsResult> => {
+      const parsed = ListWindowsParamsSchema.parse(params);
+      const raw = await this.call<ListWindowsResult>("uia.list_windows", parsed, timeoutMs);
+      return this.parseSchema("uia.list_windows", ListWindowsResultSchema, raw);
+    },
+    getWindowMeta: async (params: GetWindowMetaParams, timeoutMs?: number): Promise<WindowMeta> => {
+      const parsed = GetWindowMetaParamsSchema.parse(params);
+      const raw = await this.call<WindowMeta>("uia.get_window_meta", parsed, timeoutMs);
+      return this.parseSchema("uia.get_window_meta", WindowMetaSchema, raw);
+    },
+    inspectTree: async (
+      params: InspectTreeParams,
+      timeoutMs?: number,
+    ): Promise<InspectTreeResult> => {
+      const parsed = InspectTreeParamsSchema.parse(params);
+      const effectiveTimeout =
+        timeoutMs ??
+        Math.max(
+          (parsed.timeout_ms ?? DESKTOP_LIMITS.DEFAULT_UIA_TIMEOUT_MS) + 2_000,
+          CAPTURE_RPC_TIMEOUT_MS,
+        );
+      const raw = await this.call<InspectTreeResult>("uia.inspect_tree", parsed, effectiveTimeout);
+      return this.parseSchema("uia.inspect_tree", InspectTreeResultSchema, raw);
+    },
+    invokePattern: async (params: InvokePatternParams, timeoutMs?: number): Promise<OkResult> => {
+      const parsed = InvokePatternParamsSchema.parse(params);
+      return this.call<OkResult>("uia.invoke_pattern", parsed, timeoutMs);
+    },
+  };
+
+  readonly screen = {
+    capture: async (
+      params: ScreenCaptureParams,
+      timeoutMs?: number,
+    ): Promise<ScreenCaptureResult> => {
+      const parsed = ScreenCaptureParamsSchema.parse(params);
+      const raw = await this.call<ScreenCaptureResult>("screen.capture", parsed, timeoutMs);
+      return this.parseSchema("screen.capture", ScreenCaptureResultSchema, raw);
+    },
+    ocr: async (params: ScreenOcrParams, timeoutMs?: number): Promise<CaptureWindowOcrResult> => {
+      const parsed = ScreenOcrParamsSchema.parse(params);
+      const raw = await this.call<CaptureWindowOcrResult>("screen.ocr", parsed, timeoutMs);
+      return this.parseSchema("screen.ocr", CaptureWindowOcrResultSchema, raw);
+    },
+  };
+
+  readonly capture = {
+    windowPngTmp: async (
+      params: CaptureWindowPngTmpParams,
+      timeoutMs?: number,
+    ): Promise<CaptureWindowPngTmpResult> => {
+      const parsed = CaptureWindowPngTmpParamsSchema.parse(params);
+      const raw = await this.call<CaptureWindowPngTmpResult>(
+        "capture.window_png_tmp",
+        parsed,
+        timeoutMs,
+      );
+      return this.parseSchema("capture.window_png_tmp", CaptureWindowPngTmpResultSchema, raw);
+    },
+    windowOcr: async (
+      params: CaptureWindowOcrParams,
+      timeoutMs?: number,
+    ): Promise<CaptureWindowOcrResult> => {
+      const parsed = CaptureWindowOcrParamsSchema.parse(params);
+      const raw = await this.call<CaptureWindowOcrResult>("capture.window_ocr", parsed, timeoutMs);
+      return this.parseSchema("capture.window_ocr", CaptureWindowOcrResultSchema, raw);
+    },
   };
 
   readonly secret = {
@@ -618,20 +842,24 @@ export class RustDriverRpcClient {
       const durationMs = Date.now() - pending.startedAt;
 
       if (frame.error) {
+        const errorCodeName =
+          frame.error.data !== null &&
+          typeof frame.error.data === "object" &&
+          "error_code" in frame.error.data &&
+          typeof (frame.error.data as { error_code?: unknown }).error_code === "string"
+            ? (frame.error.data as { error_code: string }).error_code
+            : DRIVER_DESKTOP_RPC_CODE_MAP[frame.error.code];
+        const sanitizedMsg = this.redactor.redactText(frame.error.message).text;
         this.options.onRpcLog?.({
           rpcId,
           method: pending.method,
           phase: "error",
           durationMs,
           errorCode: frame.error.code,
-          errorMessage: this.redactor.redactText(frame.error.message).text,
+          errorMessage: sanitizedMsg,
         });
         pending.reject(
-          new DriverRpcError(
-            frame.error.code,
-            this.redactor.redactText(frame.error.message).text,
-            frame.error.data,
-          ),
+          new DriverRpcError(frame.error.code, sanitizedMsg, frame.error.data, errorCodeName),
         );
       } else {
         this.options.onRpcLog?.({
@@ -669,8 +897,26 @@ export class RustDriverRpcClient {
       case "driver.handoff_user_abort":
         this.emit("handoff_user_abort", params as HandoffUserAbortNotification);
         break;
+      case "driver.input_arming": {
+        const parsed = InputArmingNotificationSchema.safeParse(params);
+        if (parsed.success) {
+          this.emit("input_arming", parsed.data);
+        }
+        break;
+      }
       default:
         break;
+    }
+  }
+
+  private parseSchema<T>(method: string, schema: { parse(val: unknown): T }, raw: unknown): T {
+    try {
+      return schema.parse(raw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        this.redactor.redactText(`Invalid driver response for '${method}': ${msg}`).text,
+      );
     }
   }
 

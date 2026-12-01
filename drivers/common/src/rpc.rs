@@ -269,10 +269,14 @@ pub struct WindowMeta {
     pub hwnd: String,
     pub pid: u32,
     pub exe_name: String,
+    #[serde(default)]
+    pub process_name: String,
     pub exe_path: String,
     pub title: String,
     pub class_name: String,
     pub is_elevated: bool,
+    #[serde(default)]
+    pub blacklisted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_foreground: Option<bool>,
     pub bounds: WindowBounds,
@@ -296,17 +300,31 @@ pub struct InspectTreeParams {
     pub max_depth: Option<u32>,
     #[serde(default)]
     pub max_nodes: Option<u32>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiaNode {
     pub runtime_id: Vec<i32>,
     pub role: String,
+    #[serde(default)]
+    pub control_type: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     pub patterns: Vec<String>,
     pub bounds: WindowBounds,
+    #[serde(default = "default_true")]
+    pub is_enabled: bool,
+    #[serde(default)]
+    pub is_offscreen: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<UiaNode>,
 }
@@ -398,14 +416,80 @@ pub struct ResetModifiersResult {
     pub released_keys: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputHandoffParams {
+    pub handoff_id: String,
+    pub hwnd: String,
+    pub expected_pid: u32,
+    pub action_type: InputActionKind,
+    #[serde(default)]
+    pub arming_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub mouse_threshold_px: Option<u32>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub delta_x: Option<i32>,
+    #[serde(default)]
+    pub delta_y: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputHandoffResult {
+    pub ok: bool,
+    pub handoff_id: String,
+    pub arming_delay_ms: u64,
+    pub executed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputAbortParams {
+    #[serde(default)]
+    pub handoff_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputAbortResult {
+    pub aborted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+    pub released_keys: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
-// ScreenCaptureBackend & OcrBackend DTOs (`capture.*`)
+// ScreenCaptureBackend & OcrBackend DTOs (`capture.*` / `screen.*`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureWindowOcrParams {
     pub hwnd: String,
     pub expected_pid: u32,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub crop: Option<[i32; 4]>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenOcrParams {
+    #[serde(default)]
+    pub hwnd: Option<String>,
+    #[serde(default)]
+    pub expected_pid: Option<u32>,
+    #[serde(default)]
+    pub region: Option<[i32; 4]>,
+    #[serde(default)]
+    pub crop: Option<[i32; 4]>,
     #[serde(default)]
     pub lang: Option<String>,
 }
@@ -420,6 +504,8 @@ pub struct OcrLine {
 pub struct CaptureWindowOcrResult {
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub language: String,
     pub text: String,
     pub lines: Vec<OcrLine>,
 }
@@ -430,6 +516,8 @@ pub struct CaptureWindowPngTmpParams {
     pub expected_pid: u32,
     #[serde(default)]
     pub crop: Option<[i32; 4]>,
+    #[serde(default)]
+    pub tmp_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +527,45 @@ pub struct CaptureWindowPngTmpResult {
     pub width: u32,
     pub height: u32,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenCaptureOutput {
+    #[default]
+    InlineBase64,
+    TempFile,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenCaptureParams {
+    #[serde(default)]
+    pub hwnd: Option<String>,
+    #[serde(default)]
+    pub expected_pid: Option<u32>,
+    #[serde(default)]
+    pub region: Option<[i32; 4]>,
+    #[serde(default)]
+    pub crop: Option<[i32; 4]>,
+    #[serde(default)]
+    pub output: ScreenCaptureOutput,
+    #[serde(default)]
+    pub tmp_dir: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenCaptureResult {
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -592,11 +719,24 @@ pub enum HandoffAbortTrigger {
     MouseMove,
     KeyPress,
     Hotkey,
+    ApiAbort,
+    WindowDrift,
+    BlacklistPopup,
+    Timeout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffUserAbortNotification {
     pub handoff_id: String,
     pub trigger: HandoffAbortTrigger,
+    pub ts_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputArmingNotification {
+    pub handoff_id: String,
+    pub hwnd: String,
+    pub expected_pid: u32,
+    pub arming_delay_ms: u64,
     pub ts_ms: u64,
 }

@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use blackveil_driver_common::error::{DriverError, DriverResult};
 use blackveil_driver_common::rpc::JobKilledBy;
 use blackveil_driver_common::rpc::{
-    HotkeyRegisterParams, HotkeyRegisterResult, HotkeyStatus, JsonRpcNotification,
-    KillTriggeredNotification, OkResult, OutboundFrame,
+    HotkeyRegisterParams, HotkeyRegisterResult, HotkeyStatus, InputAbortParams,
+    JsonRpcNotification, KillTriggeredNotification, OkResult, OutboundFrame,
 };
 use blackveil_driver_common::traits::HotkeyWatchdog;
 use blackveil_driver_common::traits::InputBackend;
@@ -110,6 +110,13 @@ impl WindowsHotkeyWatchdog {
                         let terminated_jobs = process
                             .kill_all_with_kind(JobKilledBy::Hotkey, "hotkey")
                             .unwrap_or(0);
+                        let active_handoff_aborted = input
+                            .abort_handoff(InputAbortParams {
+                                handoff_id: None,
+                                reason: Some("hotkey".to_owned()),
+                            })
+                            .map(|r| r.aborted)
+                            .unwrap_or(false);
                         let _ = input.reset_modifier_keys();
                         let ts_ms = u64::try_from(
                             SystemTime::now()
@@ -123,7 +130,7 @@ impl WindowsHotkeyWatchdog {
                             source: "hotkey".to_owned(),
                             chord: active_chord.clone(),
                             terminated_jobs,
-                            active_handoff_aborted: false,
+                            active_handoff_aborted,
                             ts_ms,
                         }) {
                             let _ = writer.try_send_priority(OutboundFrame::Notification(

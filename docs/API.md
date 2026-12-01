@@ -254,16 +254,20 @@ Every `/api/v1/*` response includes:
 | `proc.resize_pty` | `{ job_id, cols, rows }` | `{ ok: true }` | Resizes active ConPTY session |
 | `proc.kill_job` | `{ job_id, reason }` | `{ terminated: boolean }` | `TerminateJobObject` across entire descendant tree |
 | `proc.kill_all` | `{ reason }` | `{ terminated_jobs, active_handoff_aborted }` | Terminates all tracked Job Objects + aborts active handoff + `reset_modifiers` |
-| `uia.list_windows` | `{ visible_only?: true }` | `{ windows: [{ hwnd, pid, exe_name, exe_path, title, class_name, is_elevated, bounds }] }` | `hwnd` hex string (`"0x..."`); `is_elevated` flags UIPI upfront |
-| `uia.get_window_meta` | `{ hwnd }` | `{ hwnd, pid, exe_name, exe_path, title, class_name, is_elevated, is_foreground, bounds }` | Called by Policy Stages 3–4 for canonicalization & blacklists |
-| `uia.inspect_tree` | `{ hwnd, expected_pid, max_depth?: 6, max_nodes?: 400 }` | `{ hwnd, pid, truncated, nodes: [{ runtime_id[], role, name, value?, patterns[], bounds, children? }] }` | COM MTA worker; enforces depth/node caps & `expected_pid` |
-| `uia.invoke_pattern` | `{ hwnd, expected_pid, runtime_id[], pattern: "Invoke" \| "Value" \| "Toggle" \| "SelectionItem" \| "Scroll", value? }` | `{ ok: true }` | Re-verifies `expected_pid` & non-elevated UIPI; `-32012` if stale |
-| `input.start_handoff_monitor` | `{ handoff_id, expected_hwnd, expected_pid, arming_delay_ms?: 500, mouse_threshold_px?: 12 }` | `{ active: true }` | Low-level physical override hook armed after `arming_delay_ms` |
-| `input.send_action` | `{ handoff_id, expected_hwnd, expected_pid, action: "click" \| "double_click" \| "type" \| "hotkey" \| "scroll", ... }` | `{ ok: true }` | Rejects on drift; tags `SendInput` via session `dwExtraInfo` |
-| `input.stop_handoff_monitor` | `{ handoff_id }` | `{ ok: true }` | Removes hooks and ensures `reset_modifiers` |
+| `uia.list_windows` | `{ visible_only?: true }` | `{ windows: [{ hwnd, pid, exe_name, process_name, exe_path, title, class_name, is_elevated, blacklisted, is_foreground, bounds }] }` | `hwnd` hex string (`"0x..."`); `is_elevated` / `blacklisted` flag UIPI & masks blacklisted titles |
+| `uia.get_window_meta` | `{ hwnd }` | `{ hwnd, pid, exe_name, process_name, exe_path, title, class_name, is_elevated, blacklisted, is_foreground, bounds }` | Called by Policy Stages 3–4 for canonicalization & blacklists |
+| `uia.inspect_tree` | `{ hwnd, expected_pid, max_depth?: 6, max_nodes?: 400, timeout_ms?: 4000 }` | `{ hwnd, pid, truncated, nodes: [{ runtime_id[], role, control_type, name, automation_id?, value?, patterns[], bounds, is_enabled, is_offscreen, children? }] }` | Dedicated COM STA worker; enforces depth/node/timeout caps & never reads `IsPassword=true` values |
+| `uia.invoke_pattern` | `{ hwnd, expected_pid, runtime_id[], pattern: "Invoke" \| "Value" \| "Toggle" \| "SelectionItem" \| "Scroll", value? }` | `{ ok: true }` | Re-verifies `expected_pid`, non-elevated UIPI & non-password field; `-32012` if stale |
+| `input.handoff` | `{ handoff_id, hwnd, expected_pid, action_type, arming_delay_ms?: 500, timeout_ms?: 10000, mouse_threshold_px?: 12, ... }` | `{ ok: true, handoff_id, arming_delay_ms, executed }` | Enforces `>= 500 ms` arming delay (`driver.input_arming`), physical override monitor, client-rect bounds & `reset_modifiers` |
+| `input.abort` | `{ handoff_id?, reason? }` | `{ aborted: boolean, handoff_id?, released_keys[] }` | Immediately aborts active `CURSOR_HANDOFF`, resets modifiers & emits `driver.handoff_user_abort` |
+| `input.start_handoff_monitor` | `{ handoff_id, expected_hwnd, expected_pid, arming_delay_ms?: 500, mouse_threshold_px?: 12 }` | `{ active: true }` | Physical override monitor armed across `>= 500 ms` (`arming_delay_ms.max(500)`) |
+| `input.send_action` | `{ handoff_id, expected_hwnd, expected_pid, action: "click" \| "double_click" \| "type" \| "hotkey" \| "scroll", ... }` | `{ ok: true }` | Rejects on drift/out-of-rect; tags `SendInput` via session `dwExtraInfo` |
+| `input.stop_handoff_monitor` | `{ handoff_id }` | `{ ok: true }` | Stops monitor and ensures `reset_modifiers` |
 | `input.reset_modifiers` | `{}` | `{ released_keys[] }` | Sends key-up for any logically held `Ctrl`/`Alt`/`Shift`/`Win` |
-| `capture.window_ocr` | `{ hwnd, expected_pid, lang? }` | `{ width, height, text, lines: [{ text, bbox: [x,y,w,h] }] }` | In-process WGC + `Windows.Media.Ocr`; zero temp files |
-| `capture.window_png_tmp` | `{ hwnd, expected_pid, crop?: [x,y,w,h] }` | `{ path, sha256, width, height, size_bytes }` | Ephemeral PNG strictly inside owner-ACL `~/.blackveil/tmp/` (Tier-3 `CLOUD_VLM_UPLOAD` only) |
+| `screen.capture` | `{ hwnd?, expected_pid?, region?, crop?, output?: "inline_base64" \| "temp_file", tmp_dir?, max_bytes? }` | `{ width, height, format: "png", size_bytes, sha256, png_base64?, path? }` | Bounded GDI/WinRT capture (`window_guard` / sensitive overlap guard); `temp_file` requires private `tmp_dir` |
+| `screen.ocr` | `{ hwnd?, expected_pid?, region?, crop?, lang? }` | `{ width, height, language, text, lines: [{ text, bbox: [x,y,w,h] }] }` | Strictly local `Windows.Media.Ocr` on COM MTA worker; zero network calls or temp files |
+| `capture.window_ocr` | `{ hwnd, expected_pid, lang?, crop? }` | `{ width, height, language, text, lines: [{ text, bbox: [x,y,w,h] }] }` | In-process capture + `Windows.Media.Ocr`; zero temp files |
+| `capture.window_png_tmp` | `{ hwnd, expected_pid, crop?, tmp_dir? }` | `{ path, sha256, width, height, size_bytes }` | Ephemeral PNG strictly inside private owner-ACL `~/.blackveil/tmp/` (Tier-3 `CLOUD_VLM_UPLOAD` only) |
 | `hotkey.register` | `{ chord?: "Ctrl+Alt+Esc", fallbacks?: ["Ctrl+Alt+Pause"] }` | `{ registered: boolean, active_chord }` | Dedicated `RegisterHotKey` thread; executes `kill_all` in-process on trigger |
 | `hotkey.unregister` | `{}` | `{ ok: true }` | Unregisters global hotkey on graceful shutdown |
 | `toast.show_approval` | `{ approval_id, agent_name, risk_trigger, reversibility, summary, expires_at_ms }` | `{ shown: boolean }` | WinRT Toast with opaque `approval_id` only (`Deny` & `Inspect & Approve`) |
@@ -278,11 +282,12 @@ Every `/api/v1/*` response includes:
 - `driver.toast_action` — `{ approval_id, action: "deny" | "inspect", ts_ms }` *(`deny` denies immediately; `inspect` mints a fresh 30 s single-use ticket and opens `/auth/callback?ticket=...&next=/?approval=<id>`)*.
 - `driver.proc_output` — `{ job_id, span_id, stream: "stdout" | "stderr" | "pty", seq, encoding: "utf8" | "base64", chunk, truncated?: boolean }`.
 - `driver.job_exited` — `{ job_id, span_id, exit_code, killed_by: "normal" | "kill_job" | "kill_all" | "hotkey" | "idle_timeout", duration_ms }`.
-- `driver.handoff_user_abort` — `{ handoff_id, trigger: "mouse_move" | "key_press" | "hotkey", ts_ms }`.
+- `driver.handoff_user_abort` — `{ handoff_id, trigger: "mouse_move" | "key_press" | "hotkey" | "api_abort" | "window_drift" | "blacklist_popup" | "timeout", ts_ms }`.
+- `driver.input_arming` — `{ handoff_id, hwnd, expected_pid, arming_delay_ms, ts_ms }` *(emitted immediately on priority lane when `>= 500 ms` `CURSOR_HANDOFF` arming begins)*.
 
 ### 4.4 Sidecar JSON-RPC Error Codes
 - **Standard JSON-RPC 2.0:** `-32700` Parse, `-32600` Invalid Request, `-32601` Method Not Found, `-32602` Invalid Params, `-32603` Internal Error.
-- **Driver Domain Range (`-32000..-32099`):** `-32010 WINDOW_STALE`, `-32011 UIPI_ELEVATED_WINDOW` *(maps to HTTP `403`)*, `-32012 ELEMENT_STALE`, `-32013 PATTERN_UNSUPPORTED`, `-32020 HANDOFF_NOT_ACTIVE / HANDOFF_ABORTED`, `-32030 JOB_NOT_FOUND`, `-32031 SPAWN_FAILED`, `-32040 OCR_UNAVAILABLE`, `-32050 HOTKEY_CONFLICT`, `-32060 CREDENTIAL_STORE_ERROR`, `-32070 TOAST_FAILED`.
+- **Driver Domain Range (`-32000..-32099`):** `-32010 WINDOW_STALE`, `-32011 UIPI_ELEVATED_WINDOW` *(maps to HTTP `403`)*, `-32012 ELEMENT_STALE`, `-32013 PATTERN_UNSUPPORTED`, `-32014 BLACKLIST_DENIED`, `-32015 LOCKED_SESSION`, `-32016 FEATURE_DISABLED`, `-32017 WINDOW_CHANGED`, `-32020 HANDOFF_NOT_ACTIVE / HANDOFF_ABORTED`, `-32021 PHYSICAL_OVERRIDE_ABORT`, `-32030 JOB_NOT_FOUND`, `-32031 SPAWN_FAILED`, `-32040 OCR_UNAVAILABLE`, `-32041 CAPTURE_FAILED`, `-32050 HOTKEY_CONFLICT`, `-32060 CREDENTIAL_STORE_ERROR`, `-32070 TOAST_FAILED`.
 
 ---
 

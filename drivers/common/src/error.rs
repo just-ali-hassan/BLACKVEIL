@@ -17,10 +17,16 @@ pub mod rpc_code {
     pub const UIPI_ELEVATED_WINDOW: i32 = -32011;
     pub const ELEMENT_STALE: i32 = -32012;
     pub const PATTERN_UNSUPPORTED: i32 = -32013;
+    pub const BLACKLIST_DENIED: i32 = -32014;
+    pub const LOCKED_SESSION: i32 = -32015;
+    pub const FEATURE_DISABLED: i32 = -32016;
+    pub const WINDOW_CHANGED: i32 = -32017;
     pub const HANDOFF_NOT_ACTIVE: i32 = -32020;
+    pub const PHYSICAL_OVERRIDE_ABORT: i32 = -32021;
     pub const JOB_NOT_FOUND: i32 = -32030;
     pub const SPAWN_FAILED: i32 = -32031;
     pub const OCR_UNAVAILABLE: i32 = -32040;
+    pub const CAPTURE_FAILED: i32 = -32041;
     pub const HOTKEY_CONFLICT: i32 = -32050;
     pub const CREDENTIAL_STORE_ERROR: i32 = -32060;
     pub const TOAST_FAILED: i32 = -32070;
@@ -75,8 +81,23 @@ pub enum DriverError {
     #[error("pattern unsupported: {0}")]
     PatternUnsupported(String),
 
+    #[error("blacklisted sensitive target denied: {0}")]
+    BlacklistDenied(String),
+
+    #[error("desktop session locked or secure desktop active: {0}")]
+    LockedSession(String),
+
+    #[error("desktop feature disabled: {0}")]
+    FeatureDisabled(String),
+
+    #[error("target window changed or PID mismatch: {0}")]
+    WindowChanged(String),
+
     #[error("handoff not active or aborted: {0}")]
     HandoffNotActive(String),
+
+    #[error("physical override detected during handoff: {0}")]
+    PhysicalOverrideAbort(String),
 
     #[error("job not found: {0}")]
     JobNotFound(String),
@@ -86,6 +107,9 @@ pub enum DriverError {
 
     #[error("OCR unavailable: {0}")]
     OcrUnavailable(String),
+
+    #[error("screen capture failed: {0}")]
+    CaptureFailed(String),
 
     #[error("hotkey conflict: {0}")]
     HotkeyConflict(String),
@@ -121,10 +145,16 @@ impl DriverError {
             Self::UipiElevatedWindow(_) => rpc_code::UIPI_ELEVATED_WINDOW,
             Self::ElementStale(_) => rpc_code::ELEMENT_STALE,
             Self::PatternUnsupported(_) => rpc_code::PATTERN_UNSUPPORTED,
+            Self::BlacklistDenied(_) => rpc_code::BLACKLIST_DENIED,
+            Self::LockedSession(_) => rpc_code::LOCKED_SESSION,
+            Self::FeatureDisabled(_) => rpc_code::FEATURE_DISABLED,
+            Self::WindowChanged(_) => rpc_code::WINDOW_CHANGED,
             Self::HandoffNotActive(_) => rpc_code::HANDOFF_NOT_ACTIVE,
+            Self::PhysicalOverrideAbort(_) => rpc_code::PHYSICAL_OVERRIDE_ABORT,
             Self::JobNotFound(_) => rpc_code::JOB_NOT_FOUND,
             Self::SpawnFailed(_) => rpc_code::SPAWN_FAILED,
             Self::OcrUnavailable(_) => rpc_code::OCR_UNAVAILABLE,
+            Self::CaptureFailed(_) => rpc_code::CAPTURE_FAILED,
             Self::HotkeyConflict(_) => rpc_code::HOTKEY_CONFLICT,
             Self::CredentialStoreError(_) => rpc_code::CREDENTIAL_STORE_ERROR,
             Self::ToastFailed(_) => rpc_code::TOAST_FAILED,
@@ -142,10 +172,16 @@ impl DriverError {
             Self::UipiElevatedWindow(_) => "UIPI_ELEVATED_WINDOW",
             Self::ElementStale(_) => "ELEMENT_STALE",
             Self::PatternUnsupported(_) => "PATTERN_UNSUPPORTED",
+            Self::BlacklistDenied(_) => "BLACKLIST_DENIED",
+            Self::LockedSession(_) => "LOCKED_SESSION",
+            Self::FeatureDisabled(_) => "FEATURE_DISABLED",
+            Self::WindowChanged(_) => "WINDOW_CHANGED",
             Self::HandoffNotActive(_) => "HANDOFF_NOT_ACTIVE",
+            Self::PhysicalOverrideAbort(_) => "PHYSICAL_OVERRIDE_ABORT",
             Self::JobNotFound(_) => "JOB_NOT_FOUND",
             Self::SpawnFailed(_) => "SPAWN_FAILED",
             Self::OcrUnavailable(_) => "OCR_UNAVAILABLE",
+            Self::CaptureFailed(_) => "CAPTURE_FAILED",
             Self::HotkeyConflict(_) => "HOTKEY_CONFLICT",
             Self::CredentialStoreError(_) => "CREDENTIAL_STORE_ERROR",
             Self::ToastFailed(_) => "TOAST_FAILED",

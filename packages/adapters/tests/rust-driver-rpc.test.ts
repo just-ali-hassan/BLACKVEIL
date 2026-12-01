@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   DRIVER_PROTOCOL_VERSION,
   DriverProtocolMismatchError,
+  DriverRpcError,
   type DriverRpcLogEntry,
   type DriverStderrRecord,
   RustDriverRpcClient,
@@ -331,5 +332,123 @@ describe("RustDriverRpcClient (live compiled blackveil-driver.exe)", () => {
     const caps = await client.restart();
     expect(caps.protocol_version).toBe(1);
     expect(client.currentStatus).toBe("ready");
+  });
+
+  it("enforces Zod bounds, fail-closed HWND checks, and live desktop RPC round-trips", async () => {
+    const client = new RustDriverRpcClient({ pingIntervalMs: 0 });
+    activeClients.push(client);
+
+    const caps = await client.start();
+    expect(caps.traits).toContain("UiAutomationBackend");
+    expect(caps.traits).toContain("ScreenCaptureBackend");
+    expect(caps.traits).toContain("OcrBackend");
+
+    const listed = await client.uia.listWindows({ visible_only: true });
+    expect(Array.isArray(listed.windows)).toBe(true);
+
+    // Client-side Zod v4 input bounds validation rejects > MAX_UIA_DEPTH before RPC
+    await expect(
+      client.uia.inspectTree({ hwnd: "0x10", expected_pid: 1, max_depth: 7 }),
+    ).rejects.toThrow();
+
+    // Live fail-closed error from Rust window_guard on non-existent HWND
+    await expect(
+      client.uia.inspectTree({ hwnd: "0x7fffffff", expected_pid: 999_999 }),
+    ).rejects.toBeInstanceOf(DriverRpcError);
+    await expect(
+      client.screen.capture({ hwnd: "0x7fffffff", expected_pid: 999_999, output: "inline_base64" }),
+    ).rejects.toBeInstanceOf(DriverRpcError);
+    await expect(
+      client.screen.ocr({ hwnd: "0x7fffffff", expected_pid: 999_999 }),
+    ).rejects.toBeInstanceOf(DriverRpcError);
+
+    const abortedIdle = await client.input.abort({ reason: "unit_idle" });
+    expect(abortedIdle.aborted).toBe(false);
+    expect(Array.isArray(abortedIdle.released_keys)).toBe(true);
+  });
+
+  it("propagates AbortSignal to input.abort on driver.input_arming and emits handoff_user_abort", async () => {
+    const dir = await makeTempDir("bv-handoff-sim-");
+    const shimPath = path.join(dir, "mock-handoff.mjs");
+    const cmdShimPath = path.join(dir, "mock-handoff.cmd");
+    const vaultSecret = "bv_mock_driver_secret_leak_check_999";
+
+    await fs.writeFile(
+      shimPath,
+      [
+        'import readline from "node:readline";',
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "let pendingHandoffId = null;",
+        "let pendingHandoffRpcId = null;",
+        'rl.on("line", (line) => {',
+        "  const req = JSON.parse(line);",
+        '  if (req.method === "driver.capabilities") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocol_version: 1, driver_version: "0.0.1", pid: process.pid, os: "windows", arch: "x86_64", traits: ["InputBackend"], hotkey: { registered: false, chord: "Ctrl+Alt+Esc" }, ocr_languages: [] } }) + "\\n");',
+        '  } else if (req.method === "driver.ping") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ts_ms: req.params.ts_ms, uptime_ms: 1, active_jobs: 0, active_handoff: pendingHandoffId !== null } }) + "\\n");',
+        '  } else if (req.method === "input.handoff") {',
+        "    pendingHandoffId = req.params.handoff_id;",
+        "    pendingHandoffRpcId = req.id;",
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "driver.input_arming", params: { handoff_id: pendingHandoffId, hwnd: req.params.hwnd, expected_pid: req.params.expected_pid, arming_delay_ms: 500, ts_ms: Date.now() } }) + "\\n");',
+        '  } else if (req.method === "input.abort") {',
+        "    const hid = pendingHandoffId ?? req.params.handoff_id;",
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "driver.handoff_user_abort", params: { handoff_id: hid, trigger: "api_abort", ts_ms: Date.now() } }) + "\\n");',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { aborted: pendingHandoffId !== null, handoff_id: hid, released_keys: ["LShift"] } }) + "\\n");',
+        "    if (pendingHandoffRpcId !== null) {",
+        `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: pendingHandoffRpcId, error: { code: -32021, message: "aborted ${vaultSecret}", data: { error_code: "PHYSICAL_OVERRIDE_ABORT" } } }) + "\\n");`,
+        "      pendingHandoffId = null;",
+        "      pendingHandoffRpcId = null;",
+        "    }",
+        '  } else if (req.method === "driver.shutdown") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { terminated_jobs: 0 } }) + "\\n");',
+        "    process.exit(0);",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    await fs.writeFile(cmdShimPath, `@echo off\r\n"${process.execPath}" "${shimPath}"\r\n`, "utf8");
+    const redactor = new SecretRedactionFilter();
+    redactor.registerSecret(vaultSecret, "test.vault");
+
+    const client = new RustDriverRpcClient({
+      driverPath: cmdShimPath,
+      redactor,
+      spawnFn: ((cmd: string, args: string[], opts: Record<string, unknown>) =>
+        spawn(cmd, args, { ...opts, shell: true })) as unknown as typeof spawn,
+      pingIntervalMs: 0,
+      autoRestart: false,
+    });
+    activeClients.push(client);
+    await client.start();
+
+    const events: string[] = [];
+    const ac = new AbortController();
+    client.on("input_arming", (ev) => {
+      events.push(`arming:${ev.handoff_id}:${ev.arming_delay_ms}`);
+      ac.abort();
+    });
+    client.on("handoff_user_abort", (ev) => {
+      events.push(`abort:${ev.handoff_id}:${ev.trigger}`);
+    });
+
+    await expect(
+      client.input.handoff(
+        {
+          handoff_id: "hoff_sig_1",
+          hwnd: "0x100",
+          expected_pid: 1234,
+          action_type: "click",
+          arming_delay_ms: 500,
+          x: 20,
+          y: 20,
+        },
+        { signal: ac.signal },
+      ),
+    ).rejects.toThrow(/aborted/i);
+
+    await waitForCondition(() => events.length >= 2, 2_000, "arming + abort notifications");
+    expect(events).toEqual(["arming:hoff_sig_1:500", "abort:hoff_sig_1:api_abort"]);
   });
 });

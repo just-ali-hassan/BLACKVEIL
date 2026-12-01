@@ -4,7 +4,8 @@ use blackveil_driver_common::error::{DriverError, DriverResult};
 use blackveil_driver_common::rpc::{
     CaptureWindowOcrParams, CaptureWindowOcrResult, CaptureWindowPngTmpParams,
     CaptureWindowPngTmpResult, GetWindowMetaParams, InspectTreeParams, InspectTreeResult,
-    InvokePatternParams, ListWindowsParams, ListWindowsResult, OkResult, WindowMeta,
+    InvokePatternParams, ListWindowsParams, ListWindowsResult, OkResult, ScreenCaptureParams,
+    ScreenCaptureResult, ScreenOcrParams, WindowMeta,
 };
 use blackveil_driver_common::traits::{OcrBackend, ScreenCaptureBackend, UiAutomationBackend};
 
@@ -37,6 +38,10 @@ impl ScreenCaptureBackend for WindowsScreenCaptureStub {
     ) -> DriverResult<CaptureWindowPngTmpResult> {
         Err(DriverError::not_implemented("capture.window_png_tmp"))
     }
+
+    fn capture_screen(&self, _params: ScreenCaptureParams) -> DriverResult<ScreenCaptureResult> {
+        Err(DriverError::not_implemented("screen.capture"))
+    }
 }
 
 pub struct WindowsOcrStub;
@@ -51,5 +56,9 @@ impl OcrBackend for WindowsOcrStub {
         _params: CaptureWindowOcrParams,
     ) -> DriverResult<CaptureWindowOcrResult> {
         Err(DriverError::not_implemented("capture.window_ocr"))
+    }
+
+    fn screen_ocr(&self, _params: ScreenOcrParams) -> DriverResult<CaptureWindowOcrResult> {
+        Err(DriverError::not_implemented("screen.ocr"))
     }
 }
