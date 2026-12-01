@@ -9,7 +9,9 @@ import {
   type DatabaseAdapter,
   type DelegationControllerRegistry,
   type EffectivePolicy,
+  type EmbeddingQueue,
   type FileLockManager,
+  type HybridMemorySearchService,
   InvalidCallSigError,
   isPathWithinRoot,
   type MemoryRepository,
@@ -71,6 +73,8 @@ export interface McpServerDeps {
   readonly db: DatabaseAdapter;
   readonly workspaceRepo: WorkspaceRepository;
   readonly memoryRepo: MemoryRepository;
+  readonly hybridSearch?: HybridMemorySearchService;
+  readonly embeddingQueue?: EmbeddingQueue;
   readonly actionLogRepo: ActionLogRepository;
   readonly fileLockManager: FileLockManager;
   readonly snapshotManager: SnapshotManager;
@@ -1047,6 +1051,10 @@ export class BlackveilMcpServer {
         const runtime: McpToolRuntime = {
           workspaceRepo: this.deps.workspaceRepo,
           memoryRepo: this.deps.memoryRepo,
+          ...(this.deps.hybridSearch !== undefined ? { hybridSearch: this.deps.hybridSearch } : {}),
+          ...(this.deps.embeddingQueue !== undefined
+            ? { embeddingQueue: this.deps.embeddingQueue }
+            : {}),
           actionLogRepo: this.deps.actionLogRepo,
           fileLockManager: this.deps.fileLockManager,
           snapshotManager: this.deps.snapshotManager,

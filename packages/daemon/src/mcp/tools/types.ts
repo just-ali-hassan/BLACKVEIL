@@ -5,8 +5,10 @@ import type {
   ApprovalManager,
   ContextSyncer,
   DelegationControllerRegistry,
+  EmbeddingQueue,
   ExecutorContext,
   FileLockManager,
+  HybridMemorySearchService,
   MemoryRepository,
   PolicyPipeline,
   PolicyToolDescriptor,
@@ -39,6 +41,8 @@ export interface McpToolProgressEvent {
 export interface McpToolRuntime {
   readonly workspaceRepo: WorkspaceRepository;
   readonly memoryRepo: MemoryRepository;
+  readonly hybridSearch?: HybridMemorySearchService;
+  readonly embeddingQueue?: EmbeddingQueue;
   readonly actionLogRepo: ActionLogRepository;
   readonly fileLockManager: FileLockManager;
   readonly snapshotManager: SnapshotManager;

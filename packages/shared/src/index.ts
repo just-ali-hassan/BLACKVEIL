@@ -7,5 +7,6 @@ export * from "./config.js";
 export * from "./cursor.js";
 export * from "./delegation.js";
 export * from "./ids.js";
+export * from "./memory.js";
 export * from "./policy.js";
 export * from "./snapshots.js";

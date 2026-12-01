@@ -5,8 +5,14 @@ import { createRequire } from "node:module";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { RustDriverRpcClient } from "@blackveil/adapters";
-import { DatabaseAdapter } from "@blackveil/core";
 import {
+  canonicalizeTargetPath,
+  DatabaseAdapter,
+  isPathWithinRoot,
+  SecretRedactionFilter,
+} from "@blackveil/core";
+import {
+  AclTamperedError,
   BlackveilDaemon,
   bootstrapBlackveilHome,
   getBlackveilHomePaths,
@@ -15,6 +21,7 @@ import {
   type McpProfile,
   probeLiveDaemon,
   resolveBlackveilHome,
+  verifyOwnerOnlyAcl,
 } from "@blackveil/daemon";
 import { Command } from "commander";
 import { disableAutostart, enableAutostart, queryAutostartStatus } from "./autostart.js";
@@ -55,9 +62,43 @@ async function readBearerContext(
 ): Promise<{ port: number; token: string; pid: number; instanceId: string } | null> {
   const home = resolveBlackveilHome(blackveilHome);
   const paths = getBlackveilHomePaths(home);
+  if (!fsSync.existsSync(paths.daemonJsonPath)) {
+    return null;
+  }
+
+  // Verify owner-only PROTECTED_DACL on daemon.json & auth.token BEFORE probing or reading token.
+  await verifyOwnerOnlyAcl(paths.daemonJsonPath, { requireProtectedDacl: true });
+  if (fsSync.existsSync(paths.authTokenPath)) {
+    await verifyOwnerOnlyAcl(paths.authTokenPath, { requireProtectedDacl: true });
+  }
+
   const probe = await probeLiveDaemon(paths.daemonJsonPath);
   if (!probe.live) return null;
 
+  const canonicalHome = canonicalizeTargetPath(home);
+  const canonicalToken = canonicalizeTargetPath(probe.info.token_path);
+  const canonicalExpected = canonicalizeTargetPath(paths.authTokenPath);
+  const tokenNorm =
+    process.platform === "win32"
+      ? canonicalToken.canonicalPath.toLowerCase()
+      : canonicalToken.canonicalPath;
+  const expectedNorm =
+    process.platform === "win32"
+      ? canonicalExpected.canonicalPath.toLowerCase()
+      : canonicalExpected.canonicalPath;
+
+  if (
+    canonicalToken.hadSymlinkOrJunction ||
+    !isPathWithinRoot(canonicalToken, canonicalHome) ||
+    tokenNorm !== expectedNorm
+  ) {
+    throw new AclTamperedError(
+      probe.info.token_path,
+      `daemon.json token_path '${probe.info.token_path}' escapes BLACKVEIL_HOME (${home})`,
+    );
+  }
+
+  await verifyOwnerOnlyAcl(probe.info.token_path, { requireProtectedDacl: true });
   const token = (await fs.readFile(probe.info.token_path, "utf8")).trim();
   return {
     port: probe.info.port,
@@ -65,6 +106,16 @@ async function readBearerContext(
     pid: probe.info.pid,
     instanceId: probe.info.instance_id,
   };
+}
+
+async function requireBearerContext(
+  blackveilHome?: string,
+): Promise<{ port: number; token: string; pid: number; instanceId: string }> {
+  const ctx = await readBearerContext(blackveilHome);
+  if (!ctx) {
+    throw new Error("blackveild is not running");
+  }
+  return ctx;
 }
 
 async function readSecretFromStdin(
@@ -151,18 +202,23 @@ async function runSecretDriverOp<T>(
 async function daemonHttpRequest<T>(
   port: number,
   token: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PATCH" | "DELETE",
   pathname: string,
   body?: unknown,
 ): Promise<{
   status: number;
-  json: { ok: boolean; data?: T; error?: { code: string; message: string } };
+  json: {
+    ok: boolean;
+    data?: T;
+    meta?: { has_more?: boolean; next_cursor?: string; latency_ms?: number };
+    error?: { code: string; message: string };
+  };
 }> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
   };
   const init: RequestInit = { method, headers };
-  if (method === "POST") {
+  if (method === "POST" || method === "PATCH") {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body ?? {});
   }
@@ -171,12 +227,31 @@ async function daemonHttpRequest<T>(
   const json = (await res.json()) as {
     ok: boolean;
     data?: T;
+    meta?: { has_more?: boolean; next_cursor?: string; latency_ms?: number };
     error?: { code: string; message: string };
   };
   return { status: res.status, json };
 }
 
+function writeRedactedOutput(
+  stdout: Writable,
+  redactor: SecretRedactionFilter,
+  payload: string,
+): void {
+  stdout.write(redactor.redactText(payload).text);
+}
+
+function writeRedactedJson(
+  stdout: Writable,
+  redactor: SecretRedactionFilter,
+  value: unknown,
+): void {
+  const redacted = redactor.redactValue(value).value;
+  stdout.write(`${redactor.redactText(JSON.stringify(redacted)).text}\n`);
+}
+
 export function createCliProgram(io: CliIo): Command {
+  const redactor = new SecretRedactionFilter();
   const program = new Command();
   program
     .name("blackveil")
@@ -614,6 +689,500 @@ export function createCliProgram(io: CliIo): Command {
             "\n",
         );
       }
+    });
+
+  // 11. blackveil agents <list|test|enable|disable|pins>
+  const agentsCmd = program
+    .command("agents")
+    .description("Inspect, health-check, and manage configured AI agents");
+
+  agentsCmd
+    .command("list")
+    .description("List configured built-in and custom agents")
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        agents: Array<{
+          agent_id: string;
+          name: string;
+          tier: string;
+          transport: string;
+          enabled: boolean;
+          network_scope: string;
+          status: string;
+          secret_status: string;
+        }>;
+        count: number;
+        local_only: boolean;
+      }>(ctx.port, ctx.token, "GET", "/api/v1/agents");
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Failed (${res.status})`).text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      const lines = [
+        `Agents (${res.json.data.count}, local_only=${res.json.data.local_only}):`,
+        ...res.json.data.agents.map(
+          (a) =>
+            `  ${a.agent_id}\tenabled=${a.enabled}\tstatus=${a.status}\ttransport=${a.transport}\tscope=${a.network_scope}\tsecret=${a.secret_status}`,
+        ),
+      ];
+      writeRedactedOutput(io.stdout, redactor, `${lines.join("\n")}\n`);
+    });
+
+  agentsCmd
+    .command("test")
+    .description("Run live health check for one or all enabled agents")
+    .argument("[id]", "Optional agent ID")
+    .option("--accept-tools", "Re-pin external MCP tool schemas after drift review", false)
+    .option("--json", "Output structured JSON", false)
+    .action(async (id: string | undefined, opts: { acceptTools: boolean; json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      if (id) {
+        const res = await daemonHttpRequest<{
+          agent_id: string;
+          status: string;
+          latency_ms: number;
+          detected_version: string | null;
+          error_code: string | null;
+          message: string | null;
+        }>(ctx.port, ctx.token, "POST", `/api/v1/agents/${encodeURIComponent(id)}/health`);
+        if (!res.json.ok || !res.json.data) {
+          throw new Error(
+            redactor.redactText(res.json.error?.message ?? `Health check failed (${res.status})`)
+              .text,
+          );
+        }
+        let repinned: unknown = null;
+        if (opts.acceptTools) {
+          const pinRes = await daemonHttpRequest<unknown>(
+            ctx.port,
+            ctx.token,
+            "POST",
+            `/api/v1/agents/${encodeURIComponent(id)}/pins/repin`,
+            {},
+          );
+          if (!pinRes.json.ok) {
+            throw new Error(
+              redactor.redactText(pinRes.json.error?.message ?? `Repin failed (${pinRes.status})`)
+                .text,
+            );
+          }
+          repinned = pinRes.json.data;
+        }
+        if (opts.json) {
+          writeRedactedJson(
+            io.stdout,
+            redactor,
+            repinned !== null ? { health: res.json.data, repin: repinned } : res.json.data,
+          );
+          return;
+        }
+        writeRedactedOutput(
+          io.stdout,
+          redactor,
+          `${res.json.data.agent_id}: ${res.json.data.status} (${res.json.data.latency_ms} ms)${res.json.data.message ? ` — ${res.json.data.message}` : ""}\n`,
+        );
+        return;
+      }
+
+      const res = await daemonHttpRequest<{
+        results: Array<{
+          agent_id: string;
+          status: string;
+          latency_ms: number;
+          message: string | null;
+        }>;
+        count: number;
+      }>(ctx.port, ctx.token, "POST", "/api/v1/agents/health");
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Health check failed (${res.status})`)
+            .text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      const lines = res.json.data.results.map(
+        (r) =>
+          `${r.agent_id}: ${r.status} (${r.latency_ms} ms)${r.message ? ` — ${r.message}` : ""}`,
+      );
+      writeRedactedOutput(io.stdout, redactor, `${lines.join("\n")}\n`);
+    });
+
+  agentsCmd
+    .command("enable")
+    .description("Enable an agent in agents.yaml")
+    .argument("<id>", "Agent ID")
+    .option("--json", "Output structured JSON", false)
+    .action(async (id: string, opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{ agent_id: string; enabled: boolean }>(
+        ctx.port,
+        ctx.token,
+        "PATCH",
+        `/api/v1/agents/${encodeURIComponent(id)}`,
+        { enabled: true },
+      );
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Enable failed (${res.status})`).text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      writeRedactedOutput(io.stdout, redactor, `Agent '${res.json.data.agent_id}' enabled\n`);
+    });
+
+  agentsCmd
+    .command("disable")
+    .description("Disable an agent in agents.yaml")
+    .argument("<id>", "Agent ID")
+    .option("--json", "Output structured JSON", false)
+    .action(async (id: string, opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{ agent_id: string; enabled: boolean }>(
+        ctx.port,
+        ctx.token,
+        "PATCH",
+        `/api/v1/agents/${encodeURIComponent(id)}`,
+        { enabled: false },
+      );
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Disable failed (${res.status})`).text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      writeRedactedOutput(io.stdout, redactor, `Agent '${res.json.data.agent_id}' disabled\n`);
+    });
+
+  // 12. blackveil traces <list|show|cancel>
+  const tracesCmd = program
+    .command("traces")
+    .description("Inspect and manage multi-agent delegation Call-Tree traces");
+
+  tracesCmd
+    .command("list")
+    .description("List recent delegation traces (keyset paginated)")
+    .option("--workspace <id>", "Filter by workspace ID")
+    .option("--status <status>", "Filter by trace status")
+    .option("--limit <n>", "Max traces per page (1..200)")
+    .option("--cursor <cursor>", "Keyset pagination cursor")
+    .option("--json", "Output structured JSON", false)
+    .action(
+      async (opts: {
+        workspace?: string;
+        status?: string;
+        limit?: string;
+        cursor?: string;
+        json: boolean;
+      }) => {
+        const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+        const params = new URLSearchParams();
+        if (opts.workspace) params.set("workspace_id", opts.workspace);
+        if (opts.status) params.set("status", opts.status);
+        if (opts.limit) params.set("limit", opts.limit);
+        if (opts.cursor) params.set("cursor", opts.cursor);
+        const qs = params.toString();
+        const res = await daemonHttpRequest<{
+          traces: Array<{
+            trace_id: string;
+            workspace_id: string;
+            root_agent: string;
+            status: string;
+            span_count: number;
+            tokens_used: number;
+            usd_used: number;
+            started_at: string;
+          }>;
+          count: number;
+        }>(ctx.port, ctx.token, "GET", `/api/v1/traces${qs ? `?${qs}` : ""}`);
+        if (!res.json.ok || !res.json.data) {
+          throw new Error(
+            redactor.redactText(res.json.error?.message ?? `Failed (${res.status})`).text,
+          );
+        }
+        if (opts.json) {
+          writeRedactedJson(io.stdout, redactor, {
+            ...res.json.data,
+            has_more: res.json.meta?.has_more ?? false,
+            ...(res.json.meta?.next_cursor ? { next_cursor: res.json.meta.next_cursor } : {}),
+          });
+          return;
+        }
+        const lines = [
+          `Traces (${res.json.data.count}):`,
+          ...res.json.data.traces.map(
+            (t) =>
+              `  ${t.trace_id}\tstatus=${t.status}\troot=${t.root_agent}\tspans=${t.span_count}\ttokens=${t.tokens_used}`,
+          ),
+        ];
+        writeRedactedOutput(io.stdout, redactor, `${lines.join("\n")}\n`);
+      },
+    );
+
+  tracesCmd
+    .command("show")
+    .description("Show a delegation trace and its Call-Tree spans")
+    .argument("<traceId>", "Trace ID (trc_<ulid>)")
+    .option("--json", "Output structured JSON", false)
+    .action(async (traceId: string, opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        trace: {
+          trace_id: string;
+          status: string;
+          root_agent: string;
+          span_count: number;
+          tokens_used: number;
+          usd_used: number;
+        };
+        spans: Array<{
+          span_id: string;
+          depth: number;
+          agent_id: string;
+          tool_name: string;
+          status: string;
+          duration_ms: number;
+        }>;
+      }>(ctx.port, ctx.token, "GET", `/api/v1/traces/${encodeURIComponent(traceId)}`);
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Trace lookup failed (${res.status})`)
+            .text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      const { trace, spans } = res.json.data;
+      const lines = [
+        `Trace ${trace.trace_id} status=${trace.status} root=${trace.root_agent} spans=${trace.span_count} tokens=${trace.tokens_used}`,
+        ...spans.map(
+          (s) =>
+            `${"  ".repeat(s.depth + 1)}${s.span_id} [${s.agent_id}] ${s.tool_name} status=${s.status} (${s.duration_ms} ms)`,
+        ),
+      ];
+      writeRedactedOutput(io.stdout, redactor, `${lines.join("\n")}\n`);
+    });
+
+  tracesCmd
+    .command("cancel")
+    .description("Cancel an active delegation trace and reconcile its worktrees")
+    .argument("<traceId>", "Trace ID (trc_<ulid>)")
+    .option("--json", "Output structured JSON", false)
+    .action(async (traceId: string, opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        trace: { trace_id: string; status: string };
+        cancelled_spans: number;
+        aborted_controllers: number;
+      }>(ctx.port, ctx.token, "POST", `/api/v1/traces/${encodeURIComponent(traceId)}/cancel`);
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Cancel failed (${res.status})`).text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      writeRedactedOutput(
+        io.stdout,
+        redactor,
+        `Cancelled trace ${res.json.data.trace.trace_id} (status=${res.json.data.trace.status}, cancelled_spans=${res.json.data.cancelled_spans})\n`,
+      );
+    });
+
+  // 13. blackveil memory <search|status|rebuild-index>
+  const memoryCmd = program
+    .command("memory")
+    .description("Search shared brain.db memory and inspect hybrid vector index status");
+
+  memoryCmd
+    .command("search")
+    .description("Search shared memories via Hybrid RRF or FTS5 fallback")
+    .argument("<query>", "Search query")
+    .option("--scope <scope>", "global | workspace")
+    .option("--workspace <id>", "Workspace ID")
+    .option("--type <type>", "ADR | task | summary | preference")
+    .option("--pinned", "Only pinned memories")
+    .option("--limit <n>", "Max results (1..200)")
+    .option("--cursor <cursor>", "Keyset pagination cursor")
+    .option("--json", "Output structured JSON", false)
+    .action(
+      async (
+        query: string,
+        opts: {
+          scope?: string;
+          workspace?: string;
+          type?: string;
+          pinned?: boolean;
+          limit?: string;
+          cursor?: string;
+          json: boolean;
+        },
+      ) => {
+        const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+        const params = new URLSearchParams({ q: query });
+        if (opts.scope) params.set("scope", opts.scope);
+        if (opts.workspace) params.set("workspace_id", opts.workspace);
+        if (opts.type) params.set("type", opts.type);
+        if (opts.pinned) params.set("pinned", "true");
+        if (opts.limit) params.set("limit", opts.limit);
+        if (opts.cursor) params.set("cursor", opts.cursor);
+
+        const res = await daemonHttpRequest<{
+          items: Array<{
+            id: string;
+            type: string;
+            scope: string;
+            title: string;
+            content: string;
+            rrf_score?: number;
+            bm25_score?: number;
+          }>;
+          count: number;
+          mode: string;
+          search_mode: string;
+          fallback_reason: string | null;
+          latency_ms: number;
+          pending_vectors: number;
+        }>(ctx.port, ctx.token, "GET", `/api/v1/memories/search?${params.toString()}`);
+
+        if (!res.json.ok || !res.json.data) {
+          throw new Error(
+            redactor.redactText(res.json.error?.message ?? `Memory search failed (${res.status})`)
+              .text,
+          );
+        }
+        if (opts.json) {
+          writeRedactedJson(io.stdout, redactor, {
+            ...res.json.data,
+            has_more: res.json.meta?.has_more ?? false,
+            ...(res.json.meta?.next_cursor ? { next_cursor: res.json.meta.next_cursor } : {}),
+          });
+          return;
+        }
+        const lines = [
+          `Search (${res.json.data.search_mode}, count=${res.json.data.count}, latency=${res.json.data.latency_ms}ms):`,
+          ...res.json.data.items.map(
+            (m) => `  ${m.id} [${m.type}/${m.scope}] ${m.title} — ${m.content.slice(0, 120)}`,
+          ),
+        ];
+        writeRedactedOutput(io.stdout, redactor, `${lines.join("\n")}\n`);
+      },
+    );
+
+  memoryCmd
+    .command("status")
+    .description("Inspect hybrid vector index, embedding provider, and queue status")
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        search_mode: string;
+        mode: string;
+        hybrid_enabled: boolean;
+        sqlite_vec_loaded: boolean;
+        fallback_reason: string | null;
+        provider: string;
+        model: string;
+        dimensions: number | null;
+        total_memories: number;
+        indexed_vectors: number;
+        pending_vectors: number;
+        failed_vectors: number;
+      }>(ctx.port, ctx.token, "GET", "/api/v1/memories/status");
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Memory status failed (${res.status})`)
+            .text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      const d = res.json.data;
+      writeRedactedOutput(
+        io.stdout,
+        redactor,
+        `memory: search_mode=${d.search_mode}, provider=${d.provider}, model=${d.model}, sqlite_vec=${d.sqlite_vec_loaded}, indexed=${d.indexed_vectors}/${d.total_memories}, pending=${d.pending_vectors}\n`,
+      );
+    });
+
+  memoryCmd
+    .command("rebuild-index")
+    .description("Rebuild FTS5 index and re-enqueue durable memories for vector indexing")
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        fts_rebuilt: boolean;
+        total_memories: number;
+        enqueued_memories: number;
+        pending_vectors: number;
+      }>(ctx.port, ctx.token, "POST", "/api/v1/db/rebuild-index", {});
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Rebuild failed (${res.status})`).text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      writeRedactedOutput(
+        io.stdout,
+        redactor,
+        `Rebuilt index: total=${res.json.data.total_memories}, enqueued=${res.json.data.enqueued_memories}, pending=${res.json.data.pending_vectors}\n`,
+      );
+    });
+
+  // 14. blackveil db rebuild-index
+  const dbCmd = program.command("db").description("Database maintenance commands for brain.db");
+
+  dbCmd
+    .command("rebuild-index")
+    .description("Rebuild FTS5 index and re-enqueue durable memories into embedding_jobs")
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { json: boolean }) => {
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        fts_rebuilt: boolean;
+        total_memories: number;
+        enqueued_memories: number;
+        pending_vectors: number;
+      }>(ctx.port, ctx.token, "POST", "/api/v1/db/rebuild-index", {});
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Rebuild failed (${res.status})`).text,
+        );
+      }
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, res.json.data);
+        return;
+      }
+      writeRedactedOutput(
+        io.stdout,
+        redactor,
+        `Rebuilt index: total=${res.json.data.total_memories}, enqueued=${res.json.data.enqueued_memories}, pending=${res.json.data.pending_vectors}\n`,
+      );
     });
 
   return program;

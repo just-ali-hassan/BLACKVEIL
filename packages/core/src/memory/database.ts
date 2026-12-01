@@ -7,6 +7,7 @@ import { SecretRedactionFilter } from "../redaction/filter.js";
 import { type CrashRecoverySummary, runStartupCrashRecovery } from "./crash-recovery.js";
 import { DatabaseCorruptionError } from "./errors.js";
 import { type MigrationDefinition, type MigrationRunResult, runMigrations } from "./migrations.js";
+import { type SqliteVecLoader, VectorIndexManager } from "./vector-index.js";
 
 export interface DatabaseOpenOptions {
   dbPath: string;
@@ -17,6 +18,9 @@ export interface DatabaseOpenOptions {
   migrations?: readonly MigrationDefinition[];
   runMigrations?: boolean;
   runCrashRecovery?: boolean;
+  enableVectorExtension?: boolean;
+  sqliteVecLoader?: SqliteVecLoader;
+  onVectorWarning?: (message: string, meta?: Record<string, unknown>) => void;
 }
 
 const DB_SIDECAR_SUFFIXES = ["", "-wal", "-shm"] as const;
@@ -92,6 +96,7 @@ export class DatabaseAdapter {
   readonly redactor: SecretRedactionFilter;
   readonly migrationResult: MigrationRunResult | null;
   readonly crashRecovery: CrashRecoverySummary | null;
+  readonly vectorIndex: VectorIndexManager;
 
   private readonly db: BetterSqlite3.Database;
   private readonly stmtCache = new Map<string, BetterSqlite3.Statement>();
@@ -104,6 +109,10 @@ export class DatabaseAdapter {
     redactor: SecretRedactionFilter,
     migrationResult: MigrationRunResult | null,
     crashRecovery: CrashRecoverySummary | null,
+    vectorOptions: {
+      loader?: SqliteVecLoader;
+      onWarning?: (message: string, meta?: Record<string, unknown>) => void;
+    },
   ) {
     this.db = db;
     this.dbPath = dbPath;
@@ -111,6 +120,7 @@ export class DatabaseAdapter {
     this.redactor = redactor;
     this.migrationResult = migrationResult;
     this.crashRecovery = crashRecovery;
+    this.vectorIndex = new VectorIndexManager(this, vectorOptions);
   }
 
   /**
@@ -192,7 +202,20 @@ export class DatabaseAdapter {
       throw err;
     }
 
-    return new DatabaseAdapter(db, dbPath, backupsDir, redactor, migrationResult, crashRecovery);
+    const adapter = new DatabaseAdapter(
+      db,
+      dbPath,
+      backupsDir,
+      redactor,
+      migrationResult,
+      crashRecovery,
+      {
+        ...(options.sqliteVecLoader !== undefined ? { loader: options.sqliteVecLoader } : {}),
+        ...(options.onVectorWarning !== undefined ? { onWarning: options.onVectorWarning } : {}),
+      },
+    );
+    await adapter.vectorIndex.initialize(Boolean(options.enableVectorExtension));
+    return adapter;
   }
 
   get isClosed(): boolean {

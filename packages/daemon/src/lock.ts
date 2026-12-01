@@ -3,8 +3,14 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
-import { atomicWriteFile, type SecretRedactionFilter } from "@blackveil/core";
 import {
+  atomicWriteFile,
+  canonicalizeTargetPath,
+  isPathWithinRoot,
+  type SecretRedactionFilter,
+} from "@blackveil/core";
+import {
+  AclTamperedError,
   assertNotSymlinkOrJunction,
   hardenOwnerOnlyAcl,
   verifyOwnerOnlyAcl,
@@ -60,6 +66,9 @@ export async function probeLiveDaemon(
     return { live: false };
   }
 
+  // Verify daemon.json is not a symlink/junction and holds owner-only PROTECTED_DACL before reading.
+  await verifyOwnerOnlyAcl(daemonJsonPath, { requireProtectedDacl: true });
+
   let info: DaemonDiscoveryInfo;
   try {
     const raw = await fs.readFile(daemonJsonPath, "utf8");
@@ -76,6 +85,34 @@ export async function probeLiveDaemon(
   } catch {
     return { live: false };
   }
+
+  const homeDir = path.dirname(path.resolve(daemonJsonPath));
+  const expectedTokenPath = path.join(homeDir, "auth.token");
+  const canonicalHome = canonicalizeTargetPath(homeDir);
+  const canonicalToken = canonicalizeTargetPath(info.token_path);
+  const canonicalExpected = canonicalizeTargetPath(expectedTokenPath);
+  const tokenNorm =
+    process.platform === "win32"
+      ? canonicalToken.canonicalPath.toLowerCase()
+      : canonicalToken.canonicalPath;
+  const expectedNorm =
+    process.platform === "win32"
+      ? canonicalExpected.canonicalPath.toLowerCase()
+      : canonicalExpected.canonicalPath;
+
+  if (
+    canonicalToken.hadSymlinkOrJunction ||
+    !isPathWithinRoot(canonicalToken, canonicalHome) ||
+    tokenNorm !== expectedNorm
+  ) {
+    throw new AclTamperedError(
+      info.token_path,
+      `daemon.json token_path '${info.token_path}' must match auth.token inside BLACKVEIL_HOME (${homeDir})`,
+    );
+  }
+
+  // Verify auth.token holds owner-only PROTECTED_DACL BEFORE reading or transmitting it.
+  await verifyOwnerOnlyAcl(info.token_path, { requireProtectedDacl: true });
 
   let token: string;
   try {
