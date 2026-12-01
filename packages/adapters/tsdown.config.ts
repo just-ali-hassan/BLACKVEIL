@@ -4,6 +4,7 @@ export default defineConfig({
   entry: {
     index: "src/index.ts",
     "agents/index": "src/agents/index.ts",
+    "browser/index": "src/browser/index.ts",
     "rust-driver-rpc/index": "src/rust-driver-rpc/index.ts",
   },
   format: ["esm"],
