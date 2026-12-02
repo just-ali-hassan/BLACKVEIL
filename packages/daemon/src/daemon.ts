@@ -17,6 +17,7 @@ import {
   RustDriverRpcClient,
 } from "@blackveil/adapters";
 import {
+  type ActionLogRecord,
   ActionLogRepository,
   AgentRegistry,
   ApprovalManager,
@@ -64,10 +65,14 @@ import {
   ApprovalDecideBodySchema,
   type ApprovalDto,
   ApprovalsQuerySchema,
+  type AuditDecision,
+  type AuditLogDto,
+  AuditLogsQuerySchema,
   AuthCallbackQuerySchema,
   AuthSessionExchangeBodySchema,
   AuthTicketMintBodySchema,
   generateId,
+  LocalOnlyPatchBodySchema,
   LocksQuerySchema,
   McpRepinBodySchema,
   MemoriesListQuerySchema,
@@ -77,6 +82,7 @@ import {
   MemoryPatchBodySchema,
   MemorySearchQuerySchema,
   type MemoryStatusDto,
+  type ReferencedSecretKeyDto,
   type SnapshotDto,
   SnapshotPinBodySchema,
   SnapshotRollbackBodySchema,
@@ -85,6 +91,7 @@ import {
   TraceIdSchema,
   TracesQuerySchema,
   type WorkspaceDto,
+  WorkspaceIdSchema,
   WorktreeIdSchema,
   WorktreesQuerySchema,
   z,
@@ -126,12 +133,6 @@ const HandoffAbortBodySchema = z
   .object({
     handoff_id: z.string().min(1).max(128).optional(),
     reason: z.string().max(256).optional(),
-  })
-  .strict();
-
-const LocalOnlyPatchBodySchema = z
-  .object({
-    local_only: z.boolean(),
   })
   .strict();
 
@@ -283,20 +284,78 @@ function toApprovalDto(rec: ApprovalRecord): ApprovalDto {
   };
 }
 
-function toSnapshotDto(rec: SnapshotRecord): SnapshotDto {
+function toSnapshotDto(rec: SnapshotRecord, redactor: SecretRedactionFilter): SnapshotDto {
   return {
     snapshot_id: rec.snapshotId,
     trace_id: rec.traceId,
     span_id: rec.spanId,
     workspace_id: rec.workspaceId,
-    agent_id: rec.agentId,
+    agent_id: redactor.redactText(rec.agentId).text,
     kind: rec.kind,
-    manifest_path: rec.manifestPath,
-    git_head: rec.gitHead,
+    manifest_path: redactor.redactText(rec.manifestPath).text,
+    git_head: rec.gitHead !== null ? redactor.redactText(rec.gitHead).text : null,
     file_count: rec.fileCount,
     size_bytes: rec.sizeBytes,
     pinned: rec.pinned,
     restored_at: rec.restoredAt !== null ? new Date(rec.restoredAt).toISOString() : null,
+    created_at: new Date(rec.createdAt).toISOString(),
+  };
+}
+
+function deriveAuditDecision(eventType: string, status: string): AuditDecision {
+  const upperEvent = eventType.toUpperCase();
+  const lowerStatus = status.toLowerCase();
+  if (upperEvent.includes("PANIC") || lowerStatus === "halted") {
+    return "PANIC";
+  }
+  if (
+    lowerStatus === "denied" ||
+    lowerStatus === "blocked" ||
+    lowerStatus === "failed" ||
+    upperEvent.includes("DENIED") ||
+    upperEvent.includes("BLOCKED") ||
+    upperEvent.includes("BLACKLIST") ||
+    upperEvent.includes("ABORT") ||
+    upperEvent.includes("EXPIRED")
+  ) {
+    return "DENY";
+  }
+  if (upperEvent.includes("APPROV") || lowerStatus.startsWith("approved")) {
+    return "APPROVE";
+  }
+  if (
+    lowerStatus === "completed" ||
+    lowerStatus === "allowed" ||
+    lowerStatus === "ok" ||
+    lowerStatus === "resumed" ||
+    lowerStatus === "created" ||
+    lowerStatus === "updated"
+  ) {
+    return "ALLOW";
+  }
+  return "INFO";
+}
+
+function toAuditLogDto(rec: ActionLogRecord, redactor: SecretRedactionFilter): AuditLogDto {
+  const redactedEventType = redactor.redactText(rec.eventType).text;
+  const redactedStatus = redactor.redactText(rec.status).text;
+  const redactedMeta = rec.meta !== null ? redactor.redactValue(rec.meta).value : null;
+  const rawTool =
+    redactedMeta && typeof redactedMeta.tool_name === "string" ? redactedMeta.tool_name : null;
+
+  return {
+    log_id: rec.logId,
+    trace_id: rec.traceId,
+    span_id: rec.spanId,
+    workspace_id: rec.workspaceId,
+    event_type: redactedEventType,
+    tool_name: rawTool !== null ? redactor.redactText(rawTool).text : null,
+    actor: redactor.redactText(rec.actor).text,
+    risk_tier: rec.riskTier,
+    status: redactedStatus,
+    decision: deriveAuditDecision(redactedEventType, redactedStatus),
+    summary: redactor.redactText(rec.summary).text,
+    meta: redactedMeta,
     created_at: new Date(rec.createdAt).toISOString(),
   };
 }
@@ -2268,7 +2327,7 @@ export class BlackveilDaemon {
         limit: queryParse.data.limit,
       });
 
-      const snapshots = result.items.map(toSnapshotDto);
+      const snapshots = result.items.map((item) => toSnapshotDto(item, this.redactor));
       return buildSuccessEnvelope(
         request,
         {
@@ -2352,7 +2411,7 @@ export class BlackveilDaemon {
       const updated = this.snapshotManager.setPinned(id, bodyParse.data.pinned);
       return buildSuccessEnvelope(
         request as Parameters<typeof buildSuccessEnvelope>[0],
-        toSnapshotDto(updated),
+        toSnapshotDto(updated, this.redactor),
       );
     };
 
@@ -2954,7 +3013,7 @@ export class BlackveilDaemon {
       });
     });
 
-    // 14. Workspaces list (active registered workspaces)
+    // 14. Workspaces list & Context Sync Preview / Manual Trigger
     this.app.get("/api/v1/workspaces", async (request) => {
       const workspaces: WorkspaceDto[] = this.workspaceRepo.list().map((ws) => ({
         id: ws.id,
@@ -2970,6 +3029,147 @@ export class BlackveilDaemon {
       return buildSuccessEnvelope(request, {
         workspaces,
         count: workspaces.length,
+      });
+    });
+
+    this.app.get("/api/v1/workspaces/:id/sync-preview", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = WorkspaceIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid workspace ID format: ${id}`);
+      }
+      if (!this.workspaceRepo.getById(idParse.data)) {
+        throw new HttpApiError("NOT_FOUND", `Workspace not found: ${idParse.data}`);
+      }
+
+      const preview = await this.syncer.preview(idParse.data);
+      return buildSuccessEnvelope(request, {
+        workspace_id: preview.workspaceId,
+        blackveil_md: this.redactor.redactText(preview.blackveilMd).text,
+        byte_count: preview.byteCount,
+        byte_budget: preview.byteBudget,
+        sha256: preview.sha256,
+        last_sync_at:
+          preview.lastSyncAt !== null ? new Date(preview.lastSyncAt).toISOString() : null,
+        agents_managed_block: this.redactor.redactText(preview.agentsManagedBlock).text,
+        marker_status: preview.markerStatus,
+      });
+    });
+
+    this.app.post("/api/v1/workspaces/:id/sync", async (request) => {
+      const { id } = request.params as { id: string };
+      const idParse = WorkspaceIdSchema.safeParse(id);
+      if (!idParse.success) {
+        throw new HttpApiError("VALIDATION_ERROR", `Invalid workspace ID format: ${id}`);
+      }
+      if (!this.workspaceRepo.getById(idParse.data)) {
+        throw new HttpApiError("NOT_FOUND", `Workspace not found: ${idParse.data}`);
+      }
+
+      const res = await this.syncer.syncNow(idParse.data);
+      this.emitDaemonEvent({
+        type: "memory.updated",
+        workspaceId: res.workspaceId,
+        payload: {
+          action: "synced",
+          workspace_id: res.workspaceId,
+          status: res.status,
+          byte_count: res.byteCount,
+          sha256: res.sha256,
+        },
+      });
+
+      return buildSuccessEnvelope(request, {
+        workspace_id: res.workspaceId,
+        status: res.status,
+        blackveil_md_status: res.blackveilMdStatus,
+        agents_md_status: res.agentsMdStatus,
+        sha256: res.sha256,
+        byte_count: res.byteCount,
+      });
+    });
+
+    // 14a. Redacted Keyset Audit Log Stream (/api/v1/audit & /api/v1/activity)
+    const handleListAuditLogs = async (request: {
+      query: unknown;
+      bvContext: { requestId: string; startedAtMs: number };
+    }) => {
+      const queryParse = AuditLogsQuerySchema.safeParse(request.query ?? {});
+      if (!queryParse.success) {
+        throw new HttpApiError(
+          "VALIDATION_ERROR",
+          `Invalid audit query: ${queryParse.error.message}`,
+        );
+      }
+
+      const q = queryParse.data;
+      const effectiveActor = q.actor ?? q.agent;
+      const effectiveTier = (q.risk_tier ?? q.tier) as 1 | 2 | 3 | undefined;
+
+      const result = this.actionLogRepo.list({
+        ...(q.workspace_id !== undefined ? { workspaceId: q.workspace_id } : {}),
+        ...(q.trace_id !== undefined ? { traceId: q.trace_id } : {}),
+        ...(q.span_id !== undefined ? { spanId: q.span_id } : {}),
+        ...(q.event_type !== undefined ? { eventType: q.event_type } : {}),
+        ...(effectiveActor !== undefined ? { actor: effectiveActor } : {}),
+        ...(effectiveTier !== undefined ? { riskTier: effectiveTier } : {}),
+        ...(q.status !== undefined ? { status: q.status } : {}),
+        ...(q.q !== undefined ? { q: q.q } : {}),
+        ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+        limit: q.limit,
+      });
+
+      const logs = result.items.map((rec) => toAuditLogDto(rec, this.redactor));
+      return buildSuccessEnvelope(
+        request as Parameters<typeof buildSuccessEnvelope>[0],
+        {
+          logs,
+          count: logs.length,
+        },
+        { hasMore: result.hasMore, nextCursor: result.nextCursor },
+      );
+    };
+
+    this.app.get("/api/v1/audit", handleListAuditLogs);
+    this.app.get("/api/v1/activity", handleListAuditLogs);
+
+    // 14b. Vault Secret Key Names (Metadata Only — ZERO secret values ever fetched or returned)
+    this.app.get("/api/v1/secrets", async (request) => {
+      let keys: string[] = [];
+      let source: "credential_manager" | "unavailable" = "unavailable";
+
+      if (this.driverClient?.currentStatus === "ready") {
+        try {
+          const listed = await this.driverClient.secret.listKeys();
+          keys = listed.keys
+            .map((k) => this.redactor.redactText(k).text)
+            .filter((k) => k.length > 0);
+          source = "credential_manager";
+        } catch {
+          keys = [];
+          source = "unavailable";
+        }
+      }
+
+      const agentSummaries = await this.agentRegistry.getAgentSummaries();
+      const referencedKeys: ReferencedSecretKeyDto[] = [];
+      for (const agent of agentSummaries) {
+        if (!agent.secret_ref) continue;
+        const credMatch = /^cred:\/\/blackveil\/([a-zA-Z0-9._-]+)$/.exec(agent.secret_ref);
+        const keyName = credMatch?.[1] ?? agent.secret_ref;
+        referencedKeys.push({
+          key_name: this.redactor.redactText(keyName).text,
+          agent_id: agent.agent_id,
+          secret_status: agent.secret_status,
+        });
+      }
+
+      return buildSuccessEnvelope(request, {
+        keys,
+        referenced_keys: referencedKeys,
+        count: keys.length,
+        source,
+        driver_status: this.driverStatus,
       });
     });
 

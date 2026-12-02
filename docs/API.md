@@ -139,7 +139,8 @@ Every `/api/v1/*` response includes:
 | `GET /api/v1/traces` | Web / CLI | Keyset paginated Root Traces (`?cursor&limit&workspace_id&status&since&until`). |
 | `GET /api/v1/traces/:id` | Web / CLI | Returns trace metadata + hierarchical span tree & waterfall timing summary (omits heavy I/O & diff payloads for fast rendering). |
 | `GET /api/v1/spans/:id` | Web / CLI | Lazy-loads full span Detail Drawer payload: redacted `input_json`/`output_json`, inline diff, `untrusted_source`, linked memory ops, locks held, and `error_json`. |
-| `GET /api/v1/activity` | Web / CLI | Keyset paginated `action_logs` hydration (`?cursor&limit&workspace_id&agent&tier&status&q`). |
+| `GET /api/v1/activity` · `GET /api/v1/audit` | Web / CLI | Keyset paginated `action_logs` hydration (`?cursor&limit&workspace_id&trace_id&span_id&agent&tier&status&q`, zero `OFFSET`, redacted). |
+| `POST /api/v1/traces/:id/cancel` | Web / CLI | Aborts active delegation controllers/handoff/browsers for `:id` and marks trace `cancelled`. |
 | `GET /api/v1/locks` | Web / CLI | Returns all active unexpired `file_locks` (`?workspace_id` optional). |
 
 ### 2.5 Tier-3 Approvals & Cursor Handoff
@@ -178,6 +179,7 @@ Every `/api/v1/*` response includes:
 | `GET /api/v1/policy` | Web / CLI | Returns immutable kernel defaults (read-only), 3-tier summary, user-custom blacklists, and `local_only` state. |
 | `PUT /api/v1/policy/blacklists` | Web / CLI | Updates user-custom paths, windows, and domains blacklists (Zod-validated, atomic `policy.yaml` write; never weakens kernel defaults). |
 | `PATCH /api/v1/policy/local-only` | Web / CLI | Toggles `local_only: boolean` in `config.yaml` (immediately blocks/unblocks cloud HTTP adapters; attempting to toggle `local_only` off while `BLACKVEIL_LOCAL_ONLY=1` is set fails closed with `422 POLICY_DENIED`). |
+| `GET /api/v1/secrets` | Web / CLI | Returns metadata-only secret key names from `SecretStoreBackend.list_keys` + `agents.yaml` `cred://blackveil/...` reference statuses (zero secret values ever fetched or returned). |
 | `POST /api/v1/db/backup` | CLI Bearer | Triggers online `better-sqlite3` `.backup()` (`{ output_path? }`), returning `path`, `size_bytes`, and `sha256`. |
 | `POST /api/v1/db/rebuild-index` | CLI Bearer | Rebuilds `memories_fts` (`VALUES('rebuild')`) and re-enqueues durable memories into `embedding_jobs` while `blackveild` holds the writer lock. |
 

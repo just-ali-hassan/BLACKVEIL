@@ -50,6 +50,7 @@ export interface ListActionLogsOptions {
   actor?: string;
   riskTier?: 1 | 2 | 3;
   status?: string;
+  q?: string;
   cursor?: string;
   limit?: number;
 }
@@ -174,6 +175,14 @@ export class ActionLogRepository {
     if (options.status !== undefined) {
       conditions.push("status = ?");
       params.push(options.status);
+    }
+    if (options.q !== undefined && options.q.trim().length > 0) {
+      const escaped = options.q.trim().replace(/[\\%_]/g, "\\$&");
+      const pattern = `%${escaped}%`;
+      conditions.push(
+        "(event_type LIKE ? ESCAPE '\\' OR actor LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')",
+      );
+      params.push(pattern, pattern, pattern);
     }
 
     if (options.cursor !== undefined) {

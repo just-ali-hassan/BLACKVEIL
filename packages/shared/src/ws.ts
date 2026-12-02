@@ -104,3 +104,36 @@ export const WorkspaceDtoSchema = z
   .strict();
 
 export type WorkspaceDto = z.infer<typeof WorkspaceDtoSchema>;
+
+export const WorkspaceSyncPreviewDtoSchema = z
+  .object({
+    workspace_id: WorkspaceIdSchema,
+    blackveil_md: z.string(),
+    byte_count: z.number().int().nonnegative(),
+    byte_budget: z.number().int().positive(),
+    sha256: z.string().length(64),
+    last_sync_at: z.string().datetime().nullable(),
+    agents_managed_block: z.string(),
+    marker_status: z.enum(["ok", "missing", "malformed", "missing_file"]),
+  })
+  .strict();
+
+export type WorkspaceSyncPreviewDto = z.infer<typeof WorkspaceSyncPreviewDtoSchema>;
+
+export const WorkspaceSyncResultDtoSchema = z
+  .object({
+    workspace_id: WorkspaceIdSchema,
+    status: z.enum(["synced", "skipped_unchanged", "skipped_marker_error"]),
+    blackveil_md_status: z.enum(["written", "unchanged"]),
+    agents_md_status: z.enum([
+      "written",
+      "unchanged",
+      "skipped_marker_error",
+      "skipped_missing_file",
+    ]),
+    sha256: z.string().length(64),
+    byte_count: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type WorkspaceSyncResultDto = z.infer<typeof WorkspaceSyncResultDtoSchema>;

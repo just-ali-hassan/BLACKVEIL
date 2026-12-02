@@ -39,7 +39,13 @@ import {
   setUnauthorizedHandler,
   triggerPanicKill,
 } from "./lib/api.js";
-import { useLiveEvents } from "./lib/ws.js";
+import {
+  INITIAL_LIVE_VIEW_SIGNALS,
+  type LiveViewSignals,
+  reduceReplayGapToSignals,
+  reduceWsEventToSignals,
+  useLiveEvents,
+} from "./lib/ws.js";
 
 const CommandDeckView = lazy(() =>
   import("./views/CommandDeck.js").then((mod) => ({ default: mod.CommandDeck })),
@@ -108,6 +114,7 @@ export function App() {
   const [locks, setLocks] = useState<ActiveLockItem[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [events, setEvents] = useState<WsSequencedEvent[]>([]);
+  const [liveSignals, setLiveSignals] = useState<LiveViewSignals>(INITIAL_LIVE_VIEW_SIGNALS);
   const [bannerBusy, setBannerBusy] = useState(false);
 
   const hydrateControlCenter = useCallback(async () => {
@@ -209,9 +216,32 @@ export function App() {
 
   const handleWsEvent = useCallback((evt: WsSequencedEvent) => {
     setEvents((prev) => [evt, ...prev].slice(0, MAX_LIVE_EVENTS));
+    setLiveSignals((prev) => reduceWsEventToSignals(prev, evt));
 
     const p = evt.payload;
     switch (evt.type) {
+      case "daemon.status":
+      case "driver.status": {
+        const nextLocalOnly = typeof p.local_only === "boolean" ? p.local_only : null;
+        const nextDriver = typeof p.driver_status === "string" ? p.driver_status : null;
+        const nextMode =
+          p.daemon_mode === "panic_halt" ||
+          p.daemon_mode === "safe_mode" ||
+          p.daemon_mode === "active"
+            ? p.daemon_mode
+            : null;
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(nextLocalOnly !== null ? { local_only: nextLocalOnly } : {}),
+                ...(nextDriver ? { driver_status: nextDriver } : {}),
+                ...(nextMode ? { daemon_mode: nextMode } : {}),
+              }
+            : prev,
+        );
+        break;
+      }
       case "approval.created": {
         const dto = p as unknown as ApprovalDto;
         if (typeof dto.approval_id === "string") {
@@ -262,25 +292,6 @@ export function App() {
         const nextMode =
           p.daemon_mode === "safe_mode" ? ("safe_mode" as const) : ("active" as const);
         setStatus((prev) => (prev ? { ...prev, daemon_mode: nextMode } : prev));
-        break;
-      }
-      case "driver.status": {
-        const nextDriver = typeof p.driver_status === "string" ? p.driver_status : null;
-        const nextMode =
-          p.daemon_mode === "panic_halt" ||
-          p.daemon_mode === "safe_mode" ||
-          p.daemon_mode === "active"
-            ? p.daemon_mode
-            : null;
-        setStatus((prev) =>
-          prev
-            ? {
-                ...prev,
-                ...(nextDriver ? { driver_status: nextDriver } : {}),
-                ...(nextMode ? { daemon_mode: nextMode } : {}),
-              }
-            : prev,
-        );
         break;
       }
       case "driver.input_arming": {
@@ -346,6 +357,7 @@ export function App() {
   }, []);
 
   const handleReplayGap = useCallback(() => {
+    setLiveSignals((prev) => reduceReplayGapToSignals(prev));
     void hydrateControlCenter().catch(() => {});
   }, [hydrateControlCenter]);
 
@@ -448,6 +460,7 @@ export function App() {
     setLocks([]);
     setWorkspaces([]);
     setEvents([]);
+    setLiveSignals(INITIAL_LIVE_VIEW_SIGNALS);
     setAuthPhase("locked");
   };
 
@@ -774,10 +787,26 @@ export function App() {
                   onAbortHandoff={handleAbortHandoff}
                 />
               )}
-              {activeRoute === "traces" && <TracesView />}
-              {activeRoute === "memory" && <MemoryView />}
-              {activeRoute === "agents" && <AgentsView />}
-              {activeRoute === "safety" && <SafetyView />}
+              {activeRoute === "traces" && (
+                <TracesView
+                  workspaces={workspaces}
+                  traceVersion={liveSignals.traceVersion}
+                  lastTraceUpdate={liveSignals.lastTraceUpdate}
+                />
+              )}
+              {activeRoute === "memory" && (
+                <MemoryView workspaces={workspaces} memoryVersion={liveSignals.memoryVersion} />
+              )}
+              {activeRoute === "agents" && <AgentsView localOnly={status?.local_only ?? false} />}
+              {activeRoute === "safety" && (
+                <SafetyView
+                  workspaces={workspaces}
+                  safetyVersion={liveSignals.safetyVersion}
+                  onLocalOnlyChanged={(nextLocalOnly) => {
+                    setStatus((prev) => (prev ? { ...prev, local_only: nextLocalOnly } : prev));
+                  }}
+                />
+              )}
             </Suspense>
           </main>
         </div>

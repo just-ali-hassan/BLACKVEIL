@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { TrustPresetSchema } from "./config.js";
+import { AgentSecretStatusSchema } from "./agents.js";
+import { PaginationQuerySchema } from "./api.js";
+import { FeatureFlagsSchema, TrustPresetSchema } from "./config.js";
 import { SpanIdSchema, TraceIdSchema, WorkspaceIdSchema } from "./ids.js";
 
 /**
@@ -118,3 +120,116 @@ export const LocksListDataSchema = z
   .strict();
 
 export type LocksListData = z.infer<typeof LocksListDataSchema>;
+
+export const AuditDecisionSchema = z.enum(["ALLOW", "DENY", "APPROVE", "PANIC", "INFO"]);
+export type AuditDecision = z.infer<typeof AuditDecisionSchema>;
+
+export const AuditLogsQuerySchema = PaginationQuerySchema.extend({
+  workspace_id: WorkspaceIdSchema.optional(),
+  trace_id: TraceIdSchema.optional(),
+  span_id: SpanIdSchema.optional(),
+  event_type: z.string().min(1).max(120).optional(),
+  actor: z.string().min(1).max(120).optional(),
+  agent: z.string().min(1).max(120).optional(),
+  risk_tier: z.coerce.number().int().min(1).max(3).optional(),
+  tier: z.coerce.number().int().min(1).max(3).optional(),
+  status: z.string().min(1).max(64).optional(),
+  q: z.string().min(1).max(200).optional(),
+}).strict();
+
+export type AuditLogsQuery = z.infer<typeof AuditLogsQuerySchema>;
+
+export const AuditLogDtoSchema = z
+  .object({
+    log_id: z.number().int().positive(),
+    trace_id: TraceIdSchema.nullable(),
+    span_id: SpanIdSchema.nullable(),
+    workspace_id: WorkspaceIdSchema.nullable(),
+    event_type: z.string().min(1),
+    tool_name: z.string().nullable(),
+    actor: z.string().min(1),
+    risk_tier: RiskTierSchema.nullable(),
+    status: z.string().min(1),
+    decision: AuditDecisionSchema,
+    summary: z.string(),
+    meta: z.record(z.string(), z.unknown()).nullable(),
+    created_at: z.string().datetime(),
+  })
+  .strict();
+
+export type AuditLogDto = z.infer<typeof AuditLogDtoSchema>;
+
+export const AuditLogsListDataSchema = z
+  .object({
+    logs: z.array(AuditLogDtoSchema),
+    count: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type AuditLogsListData = z.infer<typeof AuditLogsListDataSchema>;
+
+export const PolicyInfoDtoSchema = z
+  .object({
+    version: z.literal(1),
+    default_trust_preset: TrustPresetSchema,
+    approval_ttl_ms: z.number().int().positive(),
+    local_only: z.boolean(),
+    local_only_locked: z.boolean(),
+    features: FeatureFlagsSchema,
+    kernel_immutable_summary: z
+      .object({
+        sensitive_paths_count: z.number().int().nonnegative(),
+        sensitive_windows_count: z.number().int().nonnegative(),
+        sensitive_domains_count: z.number().int().nonnegative(),
+      })
+      .strict(),
+    custom_blacklists: z
+      .object({
+        paths: z.array(z.string()),
+        windows: z.array(z.string()),
+        domains: z.array(z.string()),
+      })
+      .strict(),
+  })
+  .strict();
+
+export type PolicyInfoDto = z.infer<typeof PolicyInfoDtoSchema>;
+
+export const LocalOnlyPatchBodySchema = z
+  .object({
+    local_only: z.boolean(),
+  })
+  .strict();
+
+export type LocalOnlyPatchBody = z.infer<typeof LocalOnlyPatchBodySchema>;
+
+export const LocalOnlyPatchDataSchema = z
+  .object({
+    local_only: z.boolean(),
+    local_only_locked: z.boolean(),
+  })
+  .strict();
+
+export type LocalOnlyPatchData = z.infer<typeof LocalOnlyPatchDataSchema>;
+
+export const ReferencedSecretKeyDtoSchema = z
+  .object({
+    key_name: z.string().min(1),
+    agent_id: z.string().min(1),
+    secret_status: AgentSecretStatusSchema,
+  })
+  .strict();
+
+export type ReferencedSecretKeyDto = z.infer<typeof ReferencedSecretKeyDtoSchema>;
+
+export const SecretsListDataSchema = z
+  .object({
+    keys: z.array(z.string().min(1)),
+    referenced_keys: z.array(ReferencedSecretKeyDtoSchema),
+    count: z.number().int().nonnegative(),
+    source: z.enum(["credential_manager", "unavailable"]),
+    driver_status: z.string().min(1),
+  })
+  .strict();
+
+export type SecretsListData = z.infer<typeof SecretsListDataSchema>;
