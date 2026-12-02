@@ -63,6 +63,21 @@ afterEach(async () => {
   }
 });
 
+function makeValidPeStub(tag = ""): Buffer {
+  const buf = Buffer.alloc(68);
+  buf[0] = 0x4d; // 'M'
+  buf[1] = 0x5a; // 'Z'
+  buf.writeUInt32LE(64, 0x3c); // e_lfanew -> 64
+  buf[64] = 0x50; // 'P'
+  buf[65] = 0x45; // 'E'
+  buf[66] = 0x00;
+  buf[67] = 0x00;
+  if (tag.length > 0) {
+    buf.write(tag, 2, Math.min(tag.length, 58), "utf8");
+  }
+  return buf;
+}
+
 describe("resolveDriverBinary", () => {
   it("prioritizes BLACKVEIL_DRIVER_PATH and fails closed when missing or non-PE", async () => {
     const dir = await makeTempDir("bv-drv-res-");
@@ -97,12 +112,21 @@ describe("resolveDriverBinary", () => {
     const root = await makeTempDir("bv-mono-");
     await fs.mkdir(path.join(root, "drivers", "target", "debug"), { recursive: true });
     await fs.mkdir(path.join(root, "drivers", "target", "release"), { recursive: true });
-    await fs.writeFile(path.join(root, "drivers", "Cargo.toml"), "[workspace]\n", "utf8");
+    await fs.writeFile(
+      path.join(root, "drivers", "Cargo.toml"),
+      '[workspace]\nmembers = ["windows"]\n',
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(root, "package.json"),
+      JSON.stringify({ name: "blackveil-workspace", private: true }),
+      "utf8",
+    );
 
     const debugBin = path.join(root, "drivers", "target", "debug", "blackveil-driver.exe");
     const releaseBin = path.join(root, "drivers", "target", "release", "blackveil-driver.exe");
-    await fs.writeFile(debugBin, Buffer.from("MZdebug"));
-    await fs.writeFile(releaseBin, Buffer.from("MZrelease"));
+    await fs.writeFile(debugBin, makeValidPeStub("debug"));
+    await fs.writeFile(releaseBin, makeValidPeStub("release"));
 
     const older = new Date(Date.now() - 60_000);
     const newer = new Date(Date.now());
@@ -123,10 +147,21 @@ describe("resolveDriverBinary", () => {
     expect(forcedDebug.path).toBe(debugBin);
   });
 
-  it("falls back to packaged @blackveil/driver-<platform>-<arch> outside monorepo", async () => {
+  it("falls back to packaged @blackveil/driver-<platform>-<arch> outside monorepo and verifies SHA256SUMS.txt", async () => {
     const outsideDir = await makeTempDir("bv-pkg-");
-    const fakePackaged = path.join(outsideDir, "blackveil-driver.exe");
-    await fs.writeFile(fakePackaged, Buffer.from("MZpkg"));
+    const pkgBinDir = path.join(outsideDir, "bin");
+    await fs.mkdir(pkgBinDir, { recursive: true });
+    const fakePackaged = path.join(pkgBinDir, "blackveil-driver.exe");
+    const stubBytes = makeValidPeStub("pkg");
+    await fs.writeFile(fakePackaged, stubBytes);
+
+    const { createHash } = await import("node:crypto");
+    const digest = createHash("sha256").update(stubBytes).digest("hex");
+    await fs.writeFile(
+      path.join(outsideDir, "SHA256SUMS.txt"),
+      `${digest}  bin/blackveil-driver.exe\n`,
+      "utf8",
+    );
 
     const resolved = resolveDriverBinary({
       cwd: outsideDir,
@@ -141,6 +176,23 @@ describe("resolveDriverBinary", () => {
     expect(resolved.source).toBe("packaged");
     expect(resolved.profile).toBe("packaged");
     expect(resolved.path).toBe(fakePackaged);
+    expect(resolved.sha256Verified).toBe(true);
+
+    // Tampered SHA256SUMS.txt must fail closed
+    await fs.writeFile(
+      path.join(outsideDir, "SHA256SUMS.txt"),
+      `${"0".repeat(64)}  bin/blackveil-driver.exe\n`,
+      "utf8",
+    );
+    expect(() =>
+      resolveDriverBinary({
+        cwd: outsideDir,
+        env: {},
+        platform: "win32",
+        arch: "x64",
+        resolveModuleFn: () => fakePackaged,
+      }),
+    ).toThrow(/SHA-256 mismatch/i);
   });
 });
 

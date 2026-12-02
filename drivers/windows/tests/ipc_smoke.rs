@@ -292,7 +292,10 @@ fn ndjson_ping_capabilities_and_clean_eof_exit() {
     }));
     let (caps_json, _) = driver.read_until_response(2);
     assert_eq!(caps_json["result"]["protocol_version"], 1);
-    assert_eq!(caps_json["result"]["driver_version"], "0.0.1");
+    assert_eq!(
+        caps_json["result"]["driver_version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(caps_json["result"]["os"], std::env::consts::OS);
     assert_eq!(caps_json["result"]["arch"], std::env::consts::ARCH);
     assert!(caps_json["result"]["pid"].is_u64());

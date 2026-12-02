@@ -18,8 +18,12 @@ dist/
 build/
 .vite/
 *.tsbuildinfo
+.tsbuildinfo/
 .pnpm-store/
 coverage/
+packages/cli/web/
+packages/driver-win32-x64/bin/
+packages/driver-win32-x64/SHA256SUMS.txt
 
 # Rust / Cargo
 target/

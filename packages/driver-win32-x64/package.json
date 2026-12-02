@@ -1,0 +1,17 @@
+{
+  "name": "@blackveil/driver-win32-x64",
+  "version": "1.0.0",
+  "description": "Prebuilt Windows x64 native OS driver (blackveil-driver.exe) for BLACKVEIL",
+  "license": "Apache-2.0",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/blackveil-driver.exe",
+    "SHA256SUMS.txt"
+  ]
+}

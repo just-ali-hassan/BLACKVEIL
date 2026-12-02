@@ -2,6 +2,7 @@
 import fsSync from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SecretRedactionFilter } from "@blackveil/core";
 import { type DaemonBootstrapInfo, getDaemonBootstrapInfo } from "@blackveil/daemon";
 import { BLACKVEIL_API_VERSION } from "@blackveil/shared";
 import { runCli } from "./commands.js";
@@ -24,6 +25,7 @@ export function getCliInfo(): CliInfo {
 export * from "./autostart.js";
 export * from "./commands.js";
 export * from "./connect.js";
+export * from "./doctor.js";
 export * from "./mcp-stdio.js";
 
 function isExecutedDirectly(): boolean {
@@ -47,7 +49,9 @@ if (isExecutedDirectly()) {
     ) {
       process.exit(0);
     }
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = new SecretRedactionFilter().redactText(
+      err instanceof Error ? err.message : String(err),
+    ).text;
     process.stderr.write(`Error: ${msg}\n`);
     process.exit(commanderErr?.exitCode ?? 1);
   });

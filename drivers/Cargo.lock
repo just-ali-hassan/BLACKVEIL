@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "blackveil-driver"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "blackveil-driver-common",
  "crossbeam-channel",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "blackveil-driver-common"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",

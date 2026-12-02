@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { RustDriverRpcClient } from "@blackveil/adapters";
@@ -13,6 +14,7 @@ import {
 } from "@blackveil/core";
 import {
   AclTamperedError,
+  assertNotSymlinkOrJunction,
   BlackveilDaemon,
   bootstrapBlackveilHome,
   defaultOpenBrowserUrl,
@@ -32,6 +34,11 @@ import {
   isSupportedClient,
   SUPPORTED_MCP_CLIENTS,
 } from "./connect.js";
+import {
+  DoctorSecurityFailureError,
+  formatDoctorReportText,
+  runDoctorDiagnostics,
+} from "./doctor.js";
 import { runMcpStdioBridge } from "./mcp-stdio.js";
 
 export interface CliIo {
@@ -53,9 +60,14 @@ function readCliVersion(): string {
 }
 
 /**
- * Resolves the absolute `blackveild` entrypoint (`packages/daemon/dist/index.js`).
+ * Resolves the absolute `blackveild` entrypoint (`dist/daemon.js` when packaged, or `@blackveil/daemon` in monorepo).
  */
 export function resolveDaemonEntrypoint(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const bundledSibling = path.join(here, "daemon.js");
+  if (fsSync.existsSync(bundledSibling)) {
+    return bundledSibling;
+  }
   return fileURLToPath(import.meta.resolve("@blackveil/daemon"));
 }
 
@@ -252,8 +264,29 @@ function writeRedactedJson(
   stdout.write(`${redactor.redactText(JSON.stringify(redacted)).text}\n`);
 }
 
-export function createCliProgram(io: CliIo): Command {
-  const redactor = new SecretRedactionFilter();
+async function registerVerifiedAuthToken(
+  redactor: SecretRedactionFilter,
+  blackveilHome?: string,
+): Promise<void> {
+  try {
+    const home = resolveBlackveilHome(blackveilHome);
+    const paths = getBlackveilHomePaths(home);
+    if (!fsSync.existsSync(paths.authTokenPath)) return;
+    await assertNotSymlinkOrJunction(paths.authTokenPath);
+    await verifyOwnerOnlyAcl(paths.authTokenPath, { requireProtectedDacl: true });
+    const token = (await fs.readFile(paths.authTokenPath, "utf8")).trim();
+    if (token.length > 0) {
+      redactor.registerSecret(token, "daemon.auth.token");
+    }
+  } catch {
+    // Missing or tampered auth.token is validated explicitly by ACL / doctor checks.
+  }
+}
+
+export function createCliProgram(
+  io: CliIo,
+  redactor: SecretRedactionFilter = new SecretRedactionFilter(),
+): Command {
   const program = new Command();
   program
     .name("blackveil")
@@ -1380,6 +1413,32 @@ export function createCliProgram(io: CliIo): Command {
       );
     });
 
+  // 18. blackveil doctor [--security] [--json]
+  program
+    .command("doctor")
+    .description(
+      "Run fail-closed filesystem ACL, config/policy, DB, bundle, and live security diagnostics",
+    )
+    .option("--security", "Include deep log redaction hygiene and sidecar self-tests", false)
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { security: boolean; json: boolean }) => {
+      const report = await runDoctorDiagnostics({
+        ...(io.env.BLACKVEIL_HOME !== undefined ? { blackveilHome: io.env.BLACKVEIL_HOME } : {}),
+        security: opts.security,
+        env: io.env,
+      });
+
+      if (opts.json) {
+        writeRedactedJson(io.stdout, redactor, report);
+      } else {
+        writeRedactedOutput(io.stdout, redactor, formatDoctorReportText(report));
+      }
+
+      if (!report.ok) {
+        throw new DoctorSecurityFailureError(report);
+      }
+    });
+
   return program;
 }
 
@@ -1392,7 +1451,22 @@ export async function runCli(
     env: process.env,
   },
 ): Promise<void> {
-  const program = createCliProgram(io);
+  const redactor = new SecretRedactionFilter();
+  await registerVerifiedAuthToken(redactor, io.env.BLACKVEIL_HOME);
+  const program = createCliProgram(io, redactor);
   program.exitOverride();
-  await program.parseAsync([...argv]);
+  try {
+    await program.parseAsync([...argv]);
+  } catch (err) {
+    await registerVerifiedAuthToken(redactor, io.env.BLACKVEIL_HOME);
+    const commanderErr = err as { code?: string; exitCode?: number };
+    if (
+      commanderErr?.code !== "commander.helpDisplayed" &&
+      commanderErr?.code !== "commander.version" &&
+      err instanceof Error
+    ) {
+      err.message = redactor.redactText(err.message).text;
+    }
+    throw err;
+  }
 }

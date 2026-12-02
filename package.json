@@ -1,6 +1,6 @@
 {
   "name": "blackveil-workspace",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,7 +12,7 @@
     "driver:build": "cargo build --manifest-path drivers/Cargo.toml",
     "driver:build:release": "cargo build --release --manifest-path drivers/Cargo.toml",
     "build:packages": "pnpm --filter \"./packages/*\" build",
-    "build": "pnpm driver:build:release && pnpm build:packages && pnpm --filter ./web build",
+    "build": "pnpm driver:build:release && pnpm build:packages && pnpm --filter ./web build && node scripts/pack-and-smoke.mjs --stage-only",
     "dev": "node -e \"import('node:child_process').then(({execSync})=>execSync('pnpm --parallel --filter @blackveil/daemon --filter ./web dev',{stdio:'inherit',env:{...process.env,BLACKVEIL_HOME:'.blackveil-dev',BLACKVEIL_PORT:'4243',BLACKVEIL_DEV_ORIGIN:'http://127.0.0.1:5173',NODE_ENV:'development'}}))\"",
     "dev:daemon": "node -e \"import('node:child_process').then(({execSync})=>execSync('pnpm --filter @blackveil/daemon dev',{stdio:'inherit',env:{...process.env,BLACKVEIL_HOME:'.blackveil-dev',BLACKVEIL_PORT:'4243',BLACKVEIL_DEV_ORIGIN:'http://127.0.0.1:5173',NODE_ENV:'development'}}))\"",
     "dev:web": "node -e \"import('node:child_process').then(({execSync})=>execSync('pnpm --filter ./web dev',{stdio:'inherit',env:{...process.env,BLACKVEIL_HOME:'.blackveil-dev',BLACKVEIL_PORT:'4243',BLACKVEIL_DEV_ORIGIN:'http://127.0.0.1:5173',NODE_ENV:'development'}}))\"",
@@ -25,6 +25,9 @@
     "test:e2e": "node -e \"import('node:fs').then(async fs=>{if(!fs.existsSync('tests/e2e')){console.log('[skip] tests/e2e pending');return;}const {execSync}=await import('node:child_process');execSync('pnpm exec playwright test',{stdio:'inherit'});})\"",
     "test:desktop": "cargo test --manifest-path drivers/Cargo.toml --workspace -- --ignored",
     "test:live-agents": "node -e \"import('node:fs').then(async fs=>{if(!fs.existsSync('tests/live-agents')){console.log('[skip] tests/live-agents pending');return;}const {execSync}=await import('node:child_process');execSync('vitest run tests/live-agents',{stdio:'inherit'});})\"",
+    "bench:fts5": "node scripts/bench-fts5.mjs",
+    "soak:idle": "node scripts/soak-idle.mjs",
+    "release:smoke": "node scripts/pack-and-smoke.mjs",
     "check": "pnpm typecheck && pnpm lint && pnpm test"
   },
   "devDependencies": {
