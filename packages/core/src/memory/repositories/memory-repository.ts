@@ -180,11 +180,27 @@ function mergeRedactionCounts(
   }
 }
 
+export interface MemoryChangeEvent {
+  readonly action: "created" | "updated" | "deleted";
+  readonly memoryId: string;
+  readonly scope: MemoryScope;
+  readonly workspaceId: string | null;
+  readonly type: MemoryType;
+}
+
+export interface MemoryRepositoryOptions {
+  readonly onMemoryUpdated?: (event: MemoryChangeEvent) => void;
+}
+
 export class MemoryRepository {
   private readonly db: DatabaseAdapter;
+  private readonly onMemoryUpdated?: (event: MemoryChangeEvent) => void;
 
-  constructor(db: DatabaseAdapter) {
+  constructor(db: DatabaseAdapter, options: MemoryRepositoryOptions = {}) {
     this.db = db;
+    if (options.onMemoryUpdated !== undefined) {
+      this.onMemoryUpdated = options.onMemoryUpdated;
+    }
   }
 
   create(input: CreateMemoryInput): MemoryRecord {
@@ -225,7 +241,7 @@ export class MemoryRepository {
     const pinnedInt = input.pinned ? 1 : 0;
     const ttlExpiresAt = input.ttlExpiresAt ?? null;
 
-    return this.db.transaction(() => {
+    const created = this.db.transaction(() => {
       const info = this.db
         .prepare(
           `INSERT INTO memories (
@@ -290,6 +306,16 @@ export class MemoryRepository {
         updatedAt: now,
       };
     });
+
+    this.onMemoryUpdated?.({
+      action: "created",
+      memoryId: created.id,
+      scope: created.scope,
+      workspaceId: created.workspaceId,
+      type: created.type,
+    });
+
+    return created;
   }
 
   getById(id: string): MemoryRecord | null {
@@ -300,7 +326,7 @@ export class MemoryRepository {
   }
 
   update(id: string, patch: UpdateMemoryInput): MemoryRecord {
-    return this.db.transaction(() => {
+    const updated = this.db.transaction(() => {
       const existing = this.getById(id);
       if (!existing) {
         throw new MemoryNotFoundError(id);
@@ -420,6 +446,16 @@ export class MemoryRepository {
         updatedAt: now,
       };
     });
+
+    this.onMemoryUpdated?.({
+      action: "updated",
+      memoryId: updated.id,
+      scope: updated.scope,
+      workspaceId: updated.workspaceId,
+      type: updated.type,
+    });
+
+    return updated;
   }
 
   /**
@@ -430,7 +466,7 @@ export class MemoryRepository {
     const redactedActor = this.db.redactor.redactText(actor).text;
     const now = Date.now();
 
-    return this.db.transaction(() => {
+    const deletedRecord = this.db.transaction(() => {
       const existing = this.db
         .prepare<
           [string],
@@ -445,7 +481,7 @@ export class MemoryRepository {
         .get(id);
 
       if (!existing) {
-        return false;
+        return null;
       }
 
       this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
@@ -493,8 +529,22 @@ export class MemoryRepository {
           now,
         );
 
-      return true;
+      return existing;
     });
+
+    if (deletedRecord === null) {
+      return false;
+    }
+
+    this.onMemoryUpdated?.({
+      action: "deleted",
+      memoryId: deletedRecord.id,
+      scope: deletedRecord.scope,
+      workspaceId: deletedRecord.workspace_id,
+      type: deletedRecord.type,
+    });
+
+    return true;
   }
 
   /**

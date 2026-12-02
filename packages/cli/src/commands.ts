@@ -15,6 +15,7 @@ import {
   AclTamperedError,
   BlackveilDaemon,
   bootstrapBlackveilHome,
+  defaultOpenBrowserUrl,
   getBlackveilHomePaths,
   hardenOwnerOnlyAcl,
   MCP_PROFILES,
@@ -38,6 +39,7 @@ export interface CliIo {
   stdout: Writable;
   stderr: Writable;
   env: NodeJS.ProcessEnv;
+  openUrl?: (url: string) => void | Promise<void>;
 }
 
 function readCliVersion(): string {
@@ -1306,6 +1308,75 @@ export function createCliProgram(io: CliIo): Command {
         io.stdout,
         redactor,
         `local_only=${res.json.data.local_only} (locked=${res.json.data.local_only_locked})\n`,
+      );
+    });
+
+  // 17. blackveil ui / blackveil open
+  program
+    .command("ui")
+    .alias("open")
+    .description("Mint a 30s single-use ticket and open the BLACKVEIL Web Control Center")
+    .option("--no-open", "Print the authenticated launch URL without launching a browser")
+    .option("--print-url", "Print the authenticated launch URL to stdout", false)
+    .option("--next <path>", "Target SPA route path (e.g. /, /traces, /memory)", "/")
+    .option("--json", "Output structured JSON", false)
+    .action(async (opts: { open: boolean; printUrl: boolean; next: string; json: boolean }) => {
+      const nextTarget = opts.next.trim() || "/";
+      if (
+        nextTarget.includes("\0") ||
+        nextTarget.includes("\r") ||
+        nextTarget.includes("\n") ||
+        nextTarget.includes("\\") ||
+        nextTarget.includes("://") ||
+        !nextTarget.startsWith("/") ||
+        nextTarget.startsWith("//")
+      ) {
+        throw new Error(`Invalid --next path '${opts.next}': expected internal relative path`);
+      }
+
+      const ctx = await requireBearerContext(io.env.BLACKVEIL_HOME);
+      const res = await daemonHttpRequest<{
+        ticket: string;
+        expires_at: string;
+        ttl_ms: number;
+        callback_url: string;
+      }>(ctx.port, ctx.token, "POST", "/api/v1/auth/ticket", { next: nextTarget });
+
+      if (!res.json.ok || !res.json.data) {
+        throw new Error(
+          redactor.redactText(res.json.error?.message ?? `Ticket mint failed (${res.status})`).text,
+        );
+      }
+
+      const launchUrl = new URL(nextTarget, `http://127.0.0.1:${ctx.port}`);
+      launchUrl.searchParams.set("ticket", res.json.data.ticket);
+      const urlString = launchUrl.toString();
+
+      if (opts.open) {
+        const opener = io.openUrl ?? defaultOpenBrowserUrl;
+        await Promise.resolve(opener(urlString));
+      }
+
+      if (opts.json) {
+        io.stdout.write(
+          `${JSON.stringify({
+            url: urlString,
+            ticket: res.json.data.ticket,
+            expires_at: res.json.data.expires_at,
+            ttl_ms: res.json.data.ttl_ms,
+            opened: opts.open,
+          })}\n`,
+        );
+        return;
+      }
+
+      if (!opts.open || opts.printUrl) {
+        io.stdout.write(`${urlString}\n`);
+        return;
+      }
+
+      io.stdout.write(
+        `Opened BLACKVEIL Control Center (http://127.0.0.1:${ctx.port}${nextTarget}, ticket TTL ${Math.round(res.json.data.ttl_ms / 1000)}s)\n`,
       );
     });
 

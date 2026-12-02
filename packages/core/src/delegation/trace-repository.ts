@@ -315,6 +315,20 @@ interface UnboundTraceState {
   totalSpans: number;
 }
 
+export interface TraceUpdatedEvent {
+  readonly traceId: string;
+  readonly workspaceId: string;
+  readonly status: TraceStatus;
+  readonly tokensUsed?: number;
+  readonly usdUsed?: number;
+  readonly spanCount?: number;
+  readonly endedAt?: number | null;
+}
+
+export interface TraceRepositoryOptions {
+  readonly onTraceUpdated?: (event: TraceUpdatedEvent) => void;
+}
+
 /**
  * Persistent Call-Tree repository over `brain.db` `traces` and `spans` tables.
  * Enforces synchronous redaction, atomic budget reservation & parent totals, keyset pagination
@@ -324,9 +338,28 @@ export class TraceRepository {
   private readonly db: DatabaseAdapter;
   private readonly activeReservations = new Map<string, SpanReservation>();
   private readonly unboundTraces = new Map<string, UnboundTraceState>();
+  private readonly onTraceUpdated?: (event: TraceUpdatedEvent) => void;
 
-  constructor(db: DatabaseAdapter) {
+  constructor(db: DatabaseAdapter, options: TraceRepositoryOptions = {}) {
     this.db = db;
+    if (options.onTraceUpdated !== undefined) {
+      this.onTraceUpdated = options.onTraceUpdated;
+    }
+  }
+
+  private emitTraceUpdate(traceId: string): void {
+    if (!this.onTraceUpdated) return;
+    const rec = this.getTrace(traceId);
+    if (!rec) return;
+    this.onTraceUpdated({
+      traceId: rec.traceId,
+      workspaceId: rec.workspaceId,
+      status: rec.status,
+      tokensUsed: rec.tokensUsed,
+      usdUsed: rec.usdUsed,
+      spanCount: rec.spanCount,
+      endedAt: rec.endedAt,
+    });
   }
 
   private serializeRedactedJson(value: unknown): string | null {
@@ -360,7 +393,7 @@ export class TraceRepository {
         .run(input.traceId, shortId, input.workspaceId, safeRootAgent, tokenCap, usdCap, startedAt);
     });
 
-    return {
+    const rec: TraceRecord = {
       traceId: input.traceId,
       shortId,
       workspaceId: input.workspaceId,
@@ -375,6 +408,16 @@ export class TraceRepository {
       startedAt,
       endedAt: null,
     };
+    this.onTraceUpdated?.({
+      traceId: rec.traceId,
+      workspaceId: rec.workspaceId,
+      status: rec.status,
+      tokensUsed: rec.tokensUsed,
+      usdUsed: rec.usdUsed,
+      spanCount: rec.spanCount,
+      endedAt: rec.endedAt,
+    });
+    return rec;
   }
 
   ensureTrace(input: CreateTraceInput): void {
@@ -857,7 +900,7 @@ export class TraceRepository {
     const outputJson = this.serializeRedactedJson(input.outputSummary);
     const errorJson = this.serializeRedactedJson(input.errorSummary);
 
-    return this.db.transaction(() => {
+    const settled = this.db.transaction(() => {
       const reservation = this.activeReservations.get(input.spanId);
       this.activeReservations.delete(input.spanId);
 
@@ -932,8 +975,14 @@ export class TraceRepository {
         }
       }
 
-      return true;
+      return existing.trace_id;
     });
+
+    if (typeof settled === "string") {
+      this.emitTraceUpdate(settled);
+      return true;
+    }
+    return false;
   }
 
   settleTrace(
@@ -941,7 +990,7 @@ export class TraceRepository {
     status: Exclude<TraceStatus, "running">,
     endedAt = Date.now(),
   ): boolean {
-    return this.db.transaction(() => {
+    const changed = this.db.transaction(() => {
       const res = this.db
         .prepare(
           "UPDATE traces SET status = ?, ended_at = COALESCE(ended_at, ?) WHERE trace_id = ? AND status = 'running'",
@@ -949,6 +998,10 @@ export class TraceRepository {
         .run(status, endedAt, traceId);
       return res.changes > 0;
     });
+    if (changed) {
+      this.emitTraceUpdate(traceId);
+    }
+    return changed;
   }
 
   cancelTrace(
@@ -990,9 +1043,22 @@ export class TraceRepository {
       };
     });
 
+    const updatedTrace = this.getTrace(traceId);
+    if (result.cancelled && updatedTrace) {
+      this.onTraceUpdated?.({
+        traceId: updatedTrace.traceId,
+        workspaceId: updatedTrace.workspaceId,
+        status: updatedTrace.status,
+        tokensUsed: updatedTrace.tokensUsed,
+        usdUsed: updatedTrace.usdUsed,
+        spanCount: updatedTrace.spanCount,
+        endedAt: updatedTrace.endedAt,
+      });
+    }
+
     return {
       ...result,
-      trace: this.getTrace(traceId),
+      trace: updatedTrace,
     };
   }
 
@@ -1002,7 +1068,10 @@ export class TraceRepository {
       message: "Terminated by emergency panic halt",
     });
 
-    return this.db.transaction(() => {
+    const result = this.db.transaction(() => {
+      const runningRows = this.db
+        .prepare<[], { trace_id: string }>("SELECT trace_id FROM traces WHERE status = 'running'")
+        .all();
       const tRes = this.db
         .prepare(
           "UPDATE traces SET status = 'halted_kill', ended_at = COALESCE(ended_at, ?) WHERE status = 'running'",
@@ -1019,8 +1088,21 @@ export class TraceRepository {
         )
         .run(panicErrJson, now);
       this.activeReservations.clear();
-      return { killedTraces: tRes.changes, killedSpans: sRes.changes };
+      return {
+        killedTraces: tRes.changes,
+        killedSpans: sRes.changes,
+        killedTraceIds: runningRows.map((r) => r.trace_id),
+      };
     });
+
+    for (const traceId of result.killedTraceIds) {
+      this.emitTraceUpdate(traceId);
+    }
+
+    return {
+      killedTraces: result.killedTraces,
+      killedSpans: result.killedSpans,
+    };
   }
 
   lookupActiveSpanForCallSig(spanId: string): ActiveSpanLookupResult | null {

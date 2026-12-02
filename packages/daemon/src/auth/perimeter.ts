@@ -177,13 +177,71 @@ export interface PerimeterMiddlewareOptions {
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
-function isUnauthenticatedRoute(method: string, routePath: string): boolean {
-  if (method === "GET" && (routePath === "/healthz" || routePath === "/auth/callback")) {
+export const KNOWN_SPA_ROUTES = new Set(["/", "/traces", "/memory", "/agents", "/safety"]);
+
+const SAFE_ASSET_PATH_RE = /^\/assets\/[A-Za-z0-9._-]+$/;
+
+function isProtectedRoutePrefix(pathName: string): boolean {
+  const lower = pathName.toLowerCase();
+  return (
+    lower === "/api" ||
+    lower.startsWith("/api/") ||
+    lower === "/mcp" ||
+    lower.startsWith("/mcp/") ||
+    lower === "/ws" ||
+    lower.startsWith("/ws/") ||
+    lower === "/auth" ||
+    lower.startsWith("/auth/")
+  );
+}
+
+function isUnauthenticatedRoute(method: string, rawPath: string): boolean {
+  if (method === "GET" && (rawPath === "/healthz" || rawPath === "/auth/callback")) {
     return true;
   }
-  if (method === "POST" && routePath === "/api/v1/auth/session") {
+  if (method === "POST" && rawPath === "/api/v1/auth/session") {
     return true;
   }
+  if (method !== "GET" && method !== "HEAD") {
+    return false;
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return false;
+  }
+
+  if (
+    rawPath.includes("%") ||
+    rawPath.includes("\0") ||
+    rawPath.includes("\\") ||
+    rawPath.includes("..") ||
+    rawPath.includes("//") ||
+    decodedPath.includes("%") ||
+    decodedPath.includes("\0") ||
+    decodedPath.includes("\\") ||
+    decodedPath.includes("..") ||
+    decodedPath.includes("//")
+  ) {
+    return false;
+  }
+
+  if (isProtectedRoutePrefix(decodedPath)) {
+    return false;
+  }
+
+  if (
+    decodedPath === "/healthz" ||
+    decodedPath === "/favicon.ico" ||
+    decodedPath === "/index.html" ||
+    KNOWN_SPA_ROUTES.has(decodedPath) ||
+    SAFE_ASSET_PATH_RE.test(decodedPath)
+  ) {
+    return true;
+  }
+
   return false;
 }
 
@@ -374,6 +432,34 @@ export function registerPerimeterAndAuth(
       summary: `Rejected unauthenticated request (${request.method} ${routePath})`,
     });
     throw new HttpApiError("UNAUTHORIZED", "Missing or invalid authentication credentials");
+  });
+
+  // Defense-in-depth: fail closed if Fastify matched any protected route while authMode is unauthenticated.
+  app.addHook("preHandler", async (request: FastifyRequest) => {
+    const matchedUrl = request.routeOptions?.url;
+    if (typeof matchedUrl !== "string") return;
+
+    const isAllowedAnonymous =
+      (request.method === "POST" && matchedUrl === "/api/v1/auth/session") ||
+      (request.method === "GET" && matchedUrl === "/auth/callback");
+
+    if (
+      !isAllowedAnonymous &&
+      isProtectedRoutePrefix(matchedUrl) &&
+      request.bvContext.authMode === "unauthenticated"
+    ) {
+      options.logger.auditSecurity({
+        eventType: "AUTH_FAILED",
+        actor: "http_client",
+        status: "denied",
+        level: "warn",
+        component: "auth.perimeter",
+        requestId: request.bvContext.requestId,
+        errorCode: "UNAUTHORIZED",
+        summary: `Fail-closed preHandler rejected unauthenticated matched route (${request.method} ${matchedUrl})`,
+      });
+      throw new HttpApiError("UNAUTHORIZED", "Missing or invalid authentication credentials");
+    }
   });
 
   app.addHook("onSend", async (_request, reply, payload) => {
