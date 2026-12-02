@@ -3,7 +3,7 @@ resolver = "3"
 members = ["common", "windows"]
 
 [workspace.package]
-version = "0.0.1"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
 

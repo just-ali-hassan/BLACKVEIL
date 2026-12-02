@@ -212,6 +212,28 @@ importers:
 
   packages/cli:
     dependencies:
+      better-sqlite3:
+        specifier: ^13.2.0
+        version: 13.2.0
+      commander:
+        specifier: ^15.1.0
+        version: 15.1.0
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pino:
+        specifier: ^10.4.0
+        version: 10.4.0
+      pino-roll:
+        specifier: ^4.0.0
+        version: 4.0.0
+      yaml:
+        specifier: ^2.9.1
+        version: 2.9.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
       '@blackveil/adapters':
         specifier: workspace:*
         version: link:../adapters
@@ -224,12 +246,6 @@ importers:
       '@blackveil/shared':
         specifier: workspace:*
         version: link:../shared
-      commander:
-        specifier: ^15.1.0
-        version: 15.1.0
-      yaml:
-        specifier: ^2.9.1
-        version: 2.9.1
 
   packages/core:
     dependencies:
@@ -267,6 +283,8 @@ importers:
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
+
+  packages/driver-win32-x64: {}
 
   packages/shared:
     dependencies:

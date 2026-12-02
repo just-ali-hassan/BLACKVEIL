@@ -6,7 +6,12 @@ import { renameWithRetry } from "../internal/atomic-fs.js";
 import { SecretRedactionFilter } from "../redaction/filter.js";
 import { type CrashRecoverySummary, runStartupCrashRecovery } from "./crash-recovery.js";
 import { DatabaseCorruptionError } from "./errors.js";
-import { type MigrationDefinition, type MigrationRunResult, runMigrations } from "./migrations.js";
+import {
+  loadMigrations,
+  type MigrationDefinition,
+  type MigrationRunResult,
+  runMigrations,
+} from "./migrations.js";
 import { type SqliteVecLoader, VectorIndexManager } from "./vector-index.js";
 
 export interface DatabaseOpenOptions {
@@ -299,5 +304,99 @@ export class DatabaseAdapter {
     if (this.closed) {
       throw new Error("DatabaseAdapter is already closed");
     }
+  }
+}
+
+export interface DatabaseHealthReport {
+  readonly integrityOk: boolean;
+  readonly integrityMessage: string;
+  readonly journalMode: string;
+  readonly foreignKeysEnabled: boolean;
+  readonly foreignKeyViolationsCount: number;
+  readonly migrationVersion: number;
+  readonly expectedMigrationVersion: number;
+  readonly checksumsValid: boolean;
+  readonly checksumError?: string;
+}
+
+/**
+ * Inspects an existing `brain.db` in read-only mode (safe while `blackveild` holds the writer lock).
+ */
+export function inspectDatabaseHealth(
+  dbPath: string,
+  migrationsDir?: string,
+): DatabaseHealthReport {
+  const migrations = loadMigrations(migrationsDir);
+  const expectedMigrationVersion = migrations[migrations.length - 1]?.version ?? 0;
+  const migrationMap = new Map(migrations.map((m) => [m.version, m]));
+
+  const db = new BetterSqlite3(path.resolve(dbPath), { readonly: true, fileMustExist: true });
+  try {
+    db.pragma("busy_timeout = 5000");
+    db.pragma("foreign_keys = ON");
+    const foreignKeysEnabled = Number(db.pragma("foreign_keys", { simple: true })) === 1;
+    const journalMode = String(db.pragma("journal_mode", { simple: true }) ?? "").toLowerCase();
+
+    const integrityRows = db.pragma("integrity_check") as Array<{ integrity_check?: string }>;
+    const integrityOk = integrityRows.length === 1 && integrityRows[0]?.integrity_check === "ok";
+    const integrityMessage = integrityOk
+      ? "ok"
+      : integrityRows.map((r) => r.integrity_check ?? "unknown").join("; ") || "empty";
+
+    const fkViolations = db.pragma("foreign_key_check") as unknown[];
+    const userVersion = Number(db.pragma("user_version", { simple: true }) ?? 0);
+
+    let migrationVersion = userVersion;
+    let checksumsValid = true;
+    let checksumError: string | undefined;
+
+    const hasSchemaTable =
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations' LIMIT 1",
+        )
+        .get() !== undefined;
+
+    if (!hasSchemaTable) {
+      checksumsValid = false;
+      checksumError = "schema_migrations table is missing";
+    } else {
+      const applied = db
+        .prepare(
+          "SELECT version, name, checksum_sha256 FROM schema_migrations ORDER BY version ASC",
+        )
+        .all() as Array<{ version: number; name: string; checksum_sha256: string }>;
+
+      let maxApplied = 0;
+      for (const row of applied) {
+        if (row.version > maxApplied) maxApplied = row.version;
+        const known = migrationMap.get(row.version);
+        if (!known) {
+          checksumsValid = false;
+          checksumError = `Unknown migration version ${row.version} (${row.name})`;
+          break;
+        }
+        if (known.checksumSha256 !== row.checksum_sha256) {
+          checksumsValid = false;
+          checksumError = `Checksum mismatch on migration ${row.version} (${row.name})`;
+          break;
+        }
+      }
+      migrationVersion = Math.min(userVersion, maxApplied);
+    }
+
+    return {
+      integrityOk,
+      integrityMessage,
+      journalMode,
+      foreignKeysEnabled,
+      foreignKeyViolationsCount: fkViolations.length,
+      migrationVersion,
+      expectedMigrationVersion,
+      checksumsValid,
+      ...(checksumError !== undefined ? { checksumError } : {}),
+    };
+  } finally {
+    db.close();
   }
 }

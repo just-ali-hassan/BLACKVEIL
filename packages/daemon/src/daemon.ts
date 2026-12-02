@@ -172,25 +172,83 @@ function buildUiCspHeader(port: number): string {
   );
 }
 
-function resolveWebDistDir(override?: string): string | null {
+function isVerifiedWorkspaceDir(dir: string): boolean {
+  const cargoTomlPath = path.join(dir, "drivers", "Cargo.toml");
+  const pkgPath = path.join(dir, "package.json");
+  if (!fsSync.existsSync(cargoTomlPath) || !fsSync.existsSync(pkgPath)) {
+    return false;
+  }
+  try {
+    if (
+      fsSync.lstatSync(cargoTomlPath).isSymbolicLink() ||
+      fsSync.lstatSync(pkgPath).isSymbolicLink()
+    ) {
+      return false;
+    }
+    const pkg = JSON.parse(fsSync.readFileSync(pkgPath, "utf8")) as { name?: unknown };
+    return pkg.name === "blackveil-workspace";
+  } catch {
+    return false;
+  }
+}
+
+function isContainedNonSymlinkWebDist(candidateDir: string, allowedRootDir?: string): boolean {
+  const indexHtml = path.join(candidateDir, "index.html");
+  if (!fsSync.existsSync(indexHtml)) {
+    return false;
+  }
+  try {
+    if (
+      fsSync.lstatSync(candidateDir).isSymbolicLink() ||
+      fsSync.lstatSync(indexHtml).isSymbolicLink()
+    ) {
+      return false;
+    }
+    const realCandidate = fsSync.realpathSync.native(candidateDir);
+    const realIndex = fsSync.realpathSync.native(indexHtml);
+    if (!isRealPathInsideRoot(realIndex, realCandidate)) {
+      return false;
+    }
+    if (allowedRootDir !== undefined) {
+      const realRoot = fsSync.realpathSync.native(allowedRootDir);
+      if (!isRealPathInsideRoot(realCandidate, realRoot)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveWebDistDir(override?: string): string | null {
   if (override !== undefined) {
     const resolved = path.resolve(override);
-    return fsSync.existsSync(path.join(resolved, "index.html")) ? resolved : null;
+    return isContainedNonSymlinkWebDist(resolved) ? resolved : null;
   }
 
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, "..", "..", "..", "web", "dist"),
-    path.resolve(here, "..", "..", "web", "dist"),
-    path.resolve(here, "..", "web", "dist"),
-    path.resolve(process.cwd(), "web", "dist"),
-  ];
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const pkgRoot = path.resolve(moduleDir, "..");
+  const packagedCandidate = path.join(pkgRoot, "web", "dist");
+  if (isContainedNonSymlinkWebDist(packagedCandidate, pkgRoot)) {
+    return packagedCandidate;
+  }
 
-  for (const candidate of candidates) {
-    if (fsSync.existsSync(path.join(candidate, "index.html"))) {
-      return candidate;
+  // Monorepo fallback strictly walked upward from moduleDir (never process.cwd()).
+  let current = path.resolve(moduleDir);
+  while (true) {
+    if (isVerifiedWorkspaceDir(current)) {
+      const wsWebDist = path.join(current, "web", "dist");
+      if (isContainedNonSymlinkWebDist(wsWebDist, current)) {
+        return wsWebDist;
+      }
+      break;
     }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
   }
+
   return null;
 }
 

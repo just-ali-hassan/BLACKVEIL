@@ -73,6 +73,9 @@ All scripts run from the repository root via `pnpm` (orchestrating `packages/*`,
 | `pnpm test:e2e` | Runs headless system Edge/Chrome Playwright E2E suite | Tests all 5 Control Center views, ticket auth, `/ws`, Tier-3 `350 ms` arming, rollback drawer, and Kill-Switch |
 | `pnpm test:desktop` | `cargo test -- --ignored` + targeted Vitest | Opt-in local Windows 11 interactive desktop suite (`RegisterHotKey`, WGC/OCR, real UIA apps, `CURSOR_HANDOFF` abort) |
 | `pnpm test:live-agents` | Runs opt-in live Tier-1 CLI / Ollama smoke tests | Requires locally installed Tier-1 CLIs and/or Ollama |
+| `pnpm bench:fts5` | Benchmarks FTS5 + keyset pagination across 50,000 memories | Fails non-zero if `p95 > 50 ms` |
+| `pnpm soak:idle` | Runs steady-state idle RAM (`<= 180 MB`) & CPU (`<= 1%`) soak against live `blackveild` + driver | Defaults to `600 s` (`--duration-sec=15` for quick verification) |
+| `pnpm release:smoke` | Packs `blackveil-os` + `@blackveil/driver-win32-x64` tarballs and runs clean-room install smoke test | Executes `init -> up -> status -> doctor --security --json -> ui --no-open -> kill -> down` outside the repo |
 | `pnpm check` | Runs `typecheck` → `lint` → `test` sequentially | Single pre-PR verification gate |
 
 ### 3.2 Isolated Local Dev Loop (`pnpm dev`)
