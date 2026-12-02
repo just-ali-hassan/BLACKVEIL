@@ -202,8 +202,12 @@ export async function acquireDaemonLock(
       instance_id: instanceId,
       acquired_at: new Date().toISOString(),
     });
-    await atomicWriteFile(resolvedLockPath, payload);
-    await hardenOwnerOnlyAcl(resolvedLockPath, false);
+    await atomicWriteFile(resolvedLockPath, payload, {
+      beforeRename: async (tempPath) => {
+        await hardenOwnerOnlyAcl(tempPath, false);
+      },
+    });
+    await verifyOwnerOnlyAcl(resolvedLockPath, { requireProtectedDacl: true });
 
     let released = false;
     return {
@@ -281,7 +285,8 @@ export function generateAuthToken(): string {
 }
 
 /**
- * Atomically writes and ACL-hardens `auth.token`, and registers it into the redaction vault.
+ * Atomically writes and ACL-hardens `auth.token` before it becomes visible at `authTokenPath`,
+ * and registers it into the redaction vault.
  */
 export async function writeAuthTokenFile(
   authTokenPath: string,
@@ -290,19 +295,27 @@ export async function writeAuthTokenFile(
 ): Promise<void> {
   await assertNotSymlinkOrJunction(authTokenPath);
   redactor.registerSecret(token, "daemon.auth.token");
-  await atomicWriteFile(authTokenPath, token);
-  await hardenOwnerOnlyAcl(authTokenPath, false);
-  await verifyOwnerOnlyAcl(authTokenPath);
+  await atomicWriteFile(authTokenPath, token, {
+    beforeRename: async (tempPath) => {
+      await hardenOwnerOnlyAcl(tempPath, false);
+    },
+  });
+  await verifyOwnerOnlyAcl(authTokenPath, { requireProtectedDacl: true });
 }
 
 /**
- * Atomically writes and ACL-hardens `daemon.json`.
+ * Atomically writes and ACL-hardens `daemon.json` on a sibling temp file BEFORE renaming it
+ * onto `daemonJsonPath`, ensuring `probeLiveDaemon` never observes an unhardened file.
  */
 export async function writeDaemonDiscoveryFile(
   daemonJsonPath: string,
   info: DaemonDiscoveryInfo,
 ): Promise<void> {
   await assertNotSymlinkOrJunction(daemonJsonPath);
-  await atomicWriteFile(daemonJsonPath, `${JSON.stringify(info, null, 2)}\n`);
-  await hardenOwnerOnlyAcl(daemonJsonPath, false);
+  await atomicWriteFile(daemonJsonPath, `${JSON.stringify(info, null, 2)}\n`, {
+    beforeRename: async (tempPath) => {
+      await hardenOwnerOnlyAcl(tempPath, false);
+    },
+  });
+  await verifyOwnerOnlyAcl(daemonJsonPath, { requireProtectedDacl: true });
 }

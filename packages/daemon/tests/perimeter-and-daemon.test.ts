@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseAdapter, MemoryRepository } from "@blackveil/core";
+import { DatabaseAdapter, MemoryRepository, SecretRedactionFilter } from "@blackveil/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AclTamperedError,
@@ -18,6 +18,8 @@ import {
   resolveCurrentUserSid,
   verifyOwnerOnlyAcls,
 } from "../src/index.js";
+import { writeAuthTokenFile, writeDaemonDiscoveryFile } from "../src/lock.js";
+import { verifyOwnerOnlyAcl } from "../src/security/acl.js";
 
 const tempHomes: string[] = [];
 const activeDaemons: BlackveilDaemon[] = [];
@@ -814,4 +816,69 @@ describe("blackveild + compiled blackveil-driver.exe Checkpoint 1 E2E", () => {
     }>;
     expect(integrity[0]?.integrity_check).toBe("ok");
   }, 25_000);
+
+  it("hardens sibling temp files with PROTECTED_DACL before atomic rename so concurrent probe polling never sees inherited ACLs on daemon.json or auth.token", async () => {
+    const home = await makeIsolatedHome();
+    const bootstrap = await bootstrapBlackveilHome({ homeDir: home });
+    const redactor = new SecretRedactionFilter();
+
+    let polling = true;
+    const pollErrors: unknown[] = [];
+    const pollPromise = (async () => {
+      while (polling) {
+        if (fsSync.existsSync(bootstrap.paths.daemonJsonPath)) {
+          try {
+            await verifyOwnerOnlyAcl(bootstrap.paths.daemonJsonPath, {
+              requireProtectedDacl: true,
+            });
+          } catch (err) {
+            pollErrors.push(err);
+          }
+        }
+        if (fsSync.existsSync(bootstrap.paths.authTokenPath)) {
+          try {
+            await verifyOwnerOnlyAcl(bootstrap.paths.authTokenPath, {
+              requireProtectedDacl: true,
+            });
+          } catch (err) {
+            pollErrors.push(err);
+          }
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    })();
+
+    try {
+      await writeAuthTokenFile(bootstrap.paths.authTokenPath, "test-token-value-1", redactor);
+      await writeDaemonDiscoveryFile(bootstrap.paths.daemonJsonPath, {
+        pid: process.pid,
+        instance_id: "inst_acl_race_1",
+        port: 44242,
+        version: "0.1.0",
+        started_at: new Date().toISOString(),
+        token_path: bootstrap.paths.authTokenPath,
+      });
+
+      // Overwrite existing files while poller continues checking
+      await writeAuthTokenFile(bootstrap.paths.authTokenPath, "test-token-value-2", redactor);
+      await writeDaemonDiscoveryFile(bootstrap.paths.daemonJsonPath, {
+        pid: process.pid,
+        instance_id: "inst_acl_race_2",
+        port: 44243,
+        version: "0.1.0",
+        started_at: new Date().toISOString(),
+        token_path: bootstrap.paths.authTokenPath,
+      });
+    } finally {
+      polling = false;
+      await pollPromise;
+    }
+
+    expect(pollErrors).toEqual([]);
+    await verifyOwnerOnlyAcl(bootstrap.paths.authTokenPath, { requireProtectedDacl: true });
+    await verifyOwnerOnlyAcl(bootstrap.paths.daemonJsonPath, { requireProtectedDacl: true });
+
+    const homeEntries = await fs.readdir(bootstrap.paths.homeDir);
+    expect(homeEntries.some((entry) => entry.endsWith(".tmp"))).toBe(false);
+  }, 20_000);
 });

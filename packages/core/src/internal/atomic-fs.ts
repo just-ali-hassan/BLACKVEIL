@@ -53,11 +53,16 @@ export interface AtomicWriteOptions extends RenameRetryOptions {
    * Optional temp filename prefix (defaults to `.basename.<pid>.<rand>.tmp`).
    */
   tempSuffix?: string;
+  /**
+   * Optional hook invoked on the flushed sibling temp file immediately before atomic rename
+   * (e.g., to apply owner-only `PROTECTED_DACL` before the target path becomes visible).
+   */
+  beforeRename?: (tempPath: string) => Promise<void>;
 }
 
 /**
  * Atomically writes UTF-8 `content` to `targetPath` via a same-directory temporary file,
- * flushes via `handle.sync()`, and renames with Windows `EPERM`/`EBUSY` retry backoff.
+ * flushes via `handle.sync()`, optionally runs `beforeRename`, and renames with Windows `EPERM`/`EBUSY` retry backoff.
  * Unlinks the temp file on any failure.
  */
 export async function atomicWriteFile(
@@ -82,6 +87,10 @@ export async function atomicWriteFile(
     await handle.sync();
     await handle.close();
     handle = undefined;
+
+    if (options.beforeRename) {
+      await options.beforeRename(tempPath);
+    }
 
     await renameWithRetry(tempPath, targetPath, options);
   } catch (err) {
