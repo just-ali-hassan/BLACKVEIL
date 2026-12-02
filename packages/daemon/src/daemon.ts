@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import type { ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createAgentAdapter,
   type DelegationSigPayloadInput,
@@ -34,6 +35,8 @@ import {
   type HybridMemorySearchItem,
   HybridMemorySearchService,
   isPathWithinRoot,
+  type LockChangeEvent,
+  type MemoryChangeEvent,
   type MemoryRecord,
   MemoryRepository,
   OllamaEmbeddingProvider,
@@ -46,6 +49,7 @@ import {
   type SnapshotRecord,
   type SqliteVecLoader,
   TraceRepository,
+  type TraceUpdatedEvent,
   toAgentHealthResultDto,
   toMcpToolPinDto,
   toSpanDetailDto,
@@ -80,6 +84,7 @@ import {
   SpanIdSchema,
   TraceIdSchema,
   TracesQuerySchema,
+  type WorkspaceDto,
   WorktreeIdSchema,
   WorktreesQuerySchema,
   z,
@@ -90,6 +95,7 @@ import { ApprovalToastBridge, type BrowserUrlOpener } from "./approvals/toast-br
 import {
   buildSuccessEnvelope,
   HttpApiError,
+  KNOWN_SPA_ROUTES,
   registerPerimeterAndAuth,
   requireCliBearer,
   resolveDevOrigin,
@@ -112,6 +118,7 @@ import { BlackveilMcpServer, signDelegationCallSigWithMeta } from "./mcp/server.
 import { mapDriverRpcErrorToPolicyError } from "./mcp/tools/desktop-tools.js";
 import type { ActiveHandoffInfo } from "./mcp/tools/types.js";
 import { hardenOwnerOnlyAcl } from "./security/acl.js";
+import { BlackveilWsServer, EventReplayRing } from "./ws/index.js";
 
 const BODY_LIMIT_BYTES = 1024 * 1024; // 1 MB
 
@@ -132,9 +139,64 @@ export type DaemonMode = "active" | "safe_mode" | "panic_halt";
 
 export interface DaemonStreamEvent {
   readonly v: 1;
+  readonly seq?: number;
   readonly ts: string;
   readonly type: string;
+  readonly workspace_id?: string | null;
   readonly payload: Record<string, unknown>;
+}
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
+function buildUiCspHeader(port: number): string {
+  return (
+    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; ` +
+    `font-src 'self'; connect-src 'self' ws://127.0.0.1:${port}; ` +
+    `frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'`
+  );
+}
+
+function resolveWebDistDir(override?: string): string | null {
+  if (override !== undefined) {
+    const resolved = path.resolve(override);
+    return fsSync.existsSync(path.join(resolved, "index.html")) ? resolved : null;
+  }
+
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "..", "..", "..", "web", "dist"),
+    path.resolve(here, "..", "..", "web", "dist"),
+    path.resolve(here, "..", "web", "dist"),
+    path.resolve(process.cwd(), "web", "dist"),
+  ];
+
+  for (const candidate of candidates) {
+    if (fsSync.existsSync(path.join(candidate, "index.html"))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function isRealPathInsideRoot(realTarget: string, realRoot: string): boolean {
+  const normTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+  const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+  return normTarget === normRoot || normTarget.startsWith(`${normRoot}${path.sep}`);
 }
 
 export interface PanicReceipt {
@@ -167,6 +229,12 @@ export interface StartDaemonOptions {
   onShutdownRequested?: () => void;
   sqliteVecLoader?: SqliteVecLoader;
   embeddingProvider?: EmbeddingProvider;
+  wsReplayRingCapacity?: number;
+  wsHeartbeatIntervalMs?: number;
+  wsHeartbeatTimeoutMs?: number;
+  wsMaxBufferedBytes?: number;
+  wsMaxClients?: number;
+  webDistDir?: string;
 }
 
 function parseEnvFlag(raw: string | undefined): boolean {
@@ -297,6 +365,9 @@ export class BlackveilDaemon {
   readonly localOnlyLocked: boolean;
   readonly app: FastifyInstance;
   readonly browserManager: DaemonBrowserManager;
+  readonly wsReplayRing: EventReplayRing;
+  readonly wsServer: BlackveilWsServer;
+  private readonly webDistDir: string | null;
   private readonly mcpServer: BlackveilMcpServer;
   private readonly callSigKey = randomBytes(32);
 
@@ -352,6 +423,9 @@ export class BlackveilDaemon {
     localOnly: boolean;
     localOnlyLocked: boolean;
     app: FastifyInstance;
+    wsReplayRing: EventReplayRing;
+    wsServer: BlackveilWsServer;
+    webDistDir: string | null;
     options: StartDaemonOptions;
   }) {
     this.instanceId = params.instanceId;
@@ -389,6 +463,9 @@ export class BlackveilDaemon {
     this.localOnly = params.localOnly;
     this.localOnlyLocked = params.localOnlyLocked;
     this.app = params.app;
+    this.wsReplayRing = params.wsReplayRing;
+    this.wsServer = params.wsServer;
+    this.webDistDir = params.webDistDir;
     this.options = params.options;
     this.mcpPinStore = new BrainMetaMcpSchemaPinStore(params.db);
     this.secretResolver = new EnvAndStoreSecretResolver({
@@ -601,17 +678,23 @@ export class BlackveilDaemon {
             );
           }
           this.activeHandoff = update.state;
+          const handoffPayload = {
+            state: update.state.state,
+            handoff_id: update.state.handoff_id,
+            hwnd: update.state.hwnd,
+            expected_pid: update.state.expected_pid,
+            action_type: update.state.action_type ?? null,
+            arming_ms: update.state.arming_delay_ms,
+            started_at: update.state.started_at,
+          };
+          this.emitDaemonEvent({
+            type: "handoff.state",
+            payload: handoffPayload,
+          });
           this.emitDaemonEvent({
             type: "cursor_handoff.state",
-            payload: {
-              state: update.state.state,
-              handoff_id: update.state.handoff_id,
-              hwnd: update.state.hwnd,
-              expected_pid: update.state.expected_pid,
-              action_type: update.state.action_type ?? null,
-              arming_ms: update.state.arming_delay_ms,
-              started_at: update.state.started_at,
-            },
+            payload: handoffPayload,
+            skipWs: true,
           });
           return;
         }
@@ -619,16 +702,22 @@ export class BlackveilDaemon {
         const prev = this.activeHandoff;
         if (prev !== null && prev.handoff_id === update.handoff_id) {
           this.activeHandoff = null;
+          const handoffPayload = {
+            state: "completed",
+            handoff_id: prev.handoff_id,
+            hwnd: prev.hwnd,
+            expected_pid: prev.expected_pid,
+            action_type: prev.action_type ?? null,
+            started_at: prev.started_at,
+          };
+          this.emitDaemonEvent({
+            type: "handoff.state",
+            payload: handoffPayload,
+          });
           this.emitDaemonEvent({
             type: "cursor_handoff.state",
-            payload: {
-              state: "completed",
-              handoff_id: prev.handoff_id,
-              hwnd: prev.hwnd,
-              expected_pid: prev.expected_pid,
-              action_type: prev.action_type ?? null,
-              started_at: prev.started_at,
-            },
+            payload: handoffPayload,
+            skipWs: true,
           });
         }
       },
@@ -707,6 +796,7 @@ export class BlackveilDaemon {
     let pruner: PruningScheduler | null = null;
     let syncer: ContextSyncer | null = null;
     let app: FastifyInstance | null = null;
+    let wsServer: BlackveilWsServer | null = null;
 
     try {
       const logLevel = options.logLevel ?? resolveLogLevel(process.env.BLACKVEIL_LOG_LEVEL);
@@ -741,13 +831,21 @@ export class BlackveilDaemon {
       });
       await hardenOwnerOnlyAcl(bootstrap.paths.dbPath, false);
 
+      let daemonRef: BlackveilDaemon | null = null;
       const workspaceRepo = new WorkspaceRepository(db);
-      const memoryRepo = new MemoryRepository(db);
+      const memoryRepo = new MemoryRepository(db, {
+        onMemoryUpdated: (evt) => {
+          daemonRef?.emitMemoryUpdated(evt);
+        },
+      });
       const actionLogRepo = new ActionLogRepository(db);
-      const fileLockManager = new FileLockManager(db);
+      const fileLockManager = new FileLockManager(db, {
+        onLockChanged: (evt) => {
+          daemonRef?.emitLockUpdated(evt);
+        },
+      });
       logger.attachActionLogRepository(actionLogRepo);
 
-      let daemonRef: BlackveilDaemon | null = null;
       const initialLocalOnly = localOnlyLocked ? true : bootstrap.config.local_only;
       if (options.embeddingProvider !== undefined) {
         embeddingProvider = options.embeddingProvider;
@@ -826,11 +924,21 @@ export class BlackveilDaemon {
       const approvalManager = new ApprovalManager(db, {
         defaultTtlMs: options.approvalTtlMs ?? bootstrap.effectivePolicy.approvalTtlMs,
         actionLogRepo,
-        onApprovalCreated: (approval) => toastBridgeRef?.showApprovalToast(approval),
-        onApprovalResolved: (approval) => toastBridgeRef?.dismissApprovalToast(approval.approvalId),
+        onApprovalCreated: (approval) => {
+          void toastBridgeRef?.showApprovalToast(approval);
+          daemonRef?.emitApprovalCreated(approval);
+        },
+        onApprovalResolved: (approval) => {
+          void toastBridgeRef?.dismissApprovalToast(approval.approvalId);
+          daemonRef?.emitApprovalResolved(approval);
+        },
       });
 
-      const traceRepo = new TraceRepository(db);
+      const traceRepo = new TraceRepository(db, {
+        onTraceUpdated: (evt) => {
+          daemonRef?.emitTraceUpdated(evt);
+        },
+      });
       const worktreeManager = new WorktreeManager(db, {
         worktreesDir: bootstrap.paths.worktreesDir,
         workspaceRepo,
@@ -876,6 +984,34 @@ export class BlackveilDaemon {
         trustProxy: false,
       });
       app = fastifyApp;
+
+      const wsReplayRing = new EventReplayRing({
+        ...(options.wsReplayRingCapacity !== undefined
+          ? { capacity: options.wsReplayRingCapacity }
+          : {}),
+        redactor,
+      });
+      wsServer = new BlackveilWsServer({
+        server: fastifyApp.server,
+        instanceId,
+        getBoundPort: () => daemonRef?.boundPort ?? 0,
+        authService,
+        devOrigin,
+        redactor,
+        logger,
+        replayRing: wsReplayRing,
+        ...(options.wsMaxClients !== undefined ? { maxClients: options.wsMaxClients } : {}),
+        ...(options.wsMaxBufferedBytes !== undefined
+          ? { maxBufferedBytes: options.wsMaxBufferedBytes }
+          : {}),
+        ...(options.wsHeartbeatIntervalMs !== undefined
+          ? { heartbeatIntervalMs: options.wsHeartbeatIntervalMs }
+          : {}),
+        ...(options.wsHeartbeatTimeoutMs !== undefined
+          ? { heartbeatTimeoutMs: options.wsHeartbeatTimeoutMs }
+          : {}),
+      });
+      const webDistDir = resolveWebDistDir(options.webDistDir);
 
       const toastBridge = new ApprovalToastBridge({
         approvalManager,
@@ -923,6 +1059,9 @@ export class BlackveilDaemon {
         localOnly: localOnlyLocked ? true : bootstrap.config.local_only,
         localOnlyLocked,
         app: fastifyApp,
+        wsReplayRing,
+        wsServer,
+        webDistDir,
         options,
       });
       daemonRef = daemon;
@@ -1001,6 +1140,7 @@ export class BlackveilDaemon {
 
       return daemon;
     } catch (err) {
+      wsServer?.closeAll(1001, "Startup failed");
       await app?.close().catch(() => {});
       await embeddingQueue?.close().catch(() => {});
       await Promise.resolve(embeddingProvider?.dispose?.()).catch(() => {});
@@ -1090,10 +1230,15 @@ export class BlackveilDaemon {
       void this.toastBridge.handleToastAction(notif);
     });
 
+    client.on("status_changed", ({ status, reason }) => {
+      this.emitDriverStatus(status, reason);
+    });
+
     client.on("safe_mode", ({ reason, restartsInWindow }) => {
       if (this.daemonMode !== "panic_halt") {
         this.daemonMode = "safe_mode";
       }
+      this.emitDriverStatus("safe_mode", reason);
       this.logger.auditSecurity({
         eventType: "SAFE_MODE_ENTERED",
         actor: "system:supervisor",
@@ -1140,16 +1285,118 @@ export class BlackveilDaemon {
     };
   }
 
-  private emitDaemonEvent(params: { type: string; payload: Record<string, unknown> }): void {
+  emitApprovalCreated(approval: ApprovalRecord): void {
+    const dto = toApprovalDto(approval);
+    const workspaceId =
+      typeof approval.payloadPreview.workspace_id === "string"
+        ? approval.payloadPreview.workspace_id
+        : null;
+    this.emitDaemonEvent({
+      type: "approval.created",
+      workspaceId,
+      payload: { ...dto },
+    });
+  }
+
+  emitApprovalResolved(approval: ApprovalRecord): void {
+    const dto = toApprovalDto(approval);
+    const workspaceId =
+      typeof approval.payloadPreview.workspace_id === "string"
+        ? approval.payloadPreview.workspace_id
+        : null;
+    this.emitDaemonEvent({
+      type: "approval.resolved",
+      workspaceId,
+      payload: { ...dto },
+    });
+  }
+
+  emitLockUpdated(evt: LockChangeEvent): void {
+    this.emitDaemonEvent({
+      type: "lock.updated",
+      workspaceId: evt.lock.workspaceId,
+      payload: {
+        action: evt.action,
+        canonical_path: evt.lock.canonicalPath,
+        span_id: evt.lock.spanId,
+        workspace_id: evt.lock.workspaceId,
+        agent_id: evt.lock.agentId,
+        mode: evt.lock.mode,
+        acquired_at: new Date(evt.lock.acquiredAt).toISOString(),
+        expires_at: new Date(evt.lock.expiresAt).toISOString(),
+      },
+    });
+  }
+
+  emitMemoryUpdated(evt: MemoryChangeEvent): void {
+    this.emitDaemonEvent({
+      type: "memory.updated",
+      workspaceId: evt.workspaceId,
+      payload: {
+        action: evt.action,
+        memory_id: evt.memoryId,
+        scope: evt.scope,
+        workspace_id: evt.workspaceId,
+        type: evt.type,
+      },
+    });
+  }
+
+  emitTraceUpdated(evt: TraceUpdatedEvent): void {
+    this.emitDaemonEvent({
+      type: "trace.updated",
+      workspaceId: evt.workspaceId,
+      payload: {
+        trace_id: evt.traceId,
+        workspace_id: evt.workspaceId,
+        status: evt.status,
+        ...(evt.tokensUsed !== undefined ? { tokens_used: evt.tokensUsed } : {}),
+        ...(evt.usdUsed !== undefined ? { usd_used: evt.usdUsed } : {}),
+        ...(evt.spanCount !== undefined ? { span_count: evt.spanCount } : {}),
+        ...(evt.endedAt !== undefined
+          ? { ended_at: evt.endedAt !== null ? new Date(evt.endedAt).toISOString() : null }
+          : {}),
+      },
+    });
+  }
+
+  emitDriverStatus(driverStatus: DriverClientStatus | "disabled", reason?: string): void {
+    this.emitDaemonEvent({
+      type: "driver.status",
+      payload: {
+        daemon_mode: this.daemonMode,
+        driver_status: driverStatus,
+        ...(reason !== undefined ? { reason } : {}),
+      },
+    });
+  }
+
+  private emitDaemonEvent(params: {
+    type: string;
+    workspaceId?: string | null;
+    payload: Record<string, unknown>;
+    skipWs?: boolean;
+  }): void {
     const redactedPayload = this.redactor.redactValue(params.payload).value as Record<
       string,
       unknown
     >;
+    const workspaceId = params.workspaceId ?? null;
+    const wsEvent = params.skipWs
+      ? null
+      : this.wsServer.publish({
+          type: params.type,
+          workspaceId,
+          payload: redactedPayload,
+        });
+
     const event: DaemonStreamEvent = {
       v: 1,
-      ts: new Date().toISOString(),
+      ...(wsEvent !== null ? { seq: wsEvent.seq } : {}),
+      ts: wsEvent?.ts ?? new Date().toISOString(),
       type: params.type,
-      payload: redactedPayload,
+      workspace_id: workspaceId,
+      payload: wsEvent?.payload ?? redactedPayload,
     };
 
     for (const listener of this.daemonEventListeners) {
@@ -1218,15 +1465,31 @@ export class BlackveilDaemon {
     });
 
     this.emitDaemonEvent({
-      type: "cursor_handoff.state",
+      type: "driver.input_arming",
       payload: {
-        state: "arming",
         handoff_id: notif.handoff_id,
         hwnd: redactedHwnd,
         expected_pid: notif.expected_pid,
-        arming_ms: armingDelayMs,
-        started_at: startedAt,
+        arming_delay_ms: armingDelayMs,
+        ts_ms: notif.ts_ms,
       },
+    });
+    const handoffPayload = {
+      state: "arming",
+      handoff_id: notif.handoff_id,
+      hwnd: redactedHwnd,
+      expected_pid: notif.expected_pid,
+      arming_ms: armingDelayMs,
+      started_at: startedAt,
+    };
+    this.emitDaemonEvent({
+      type: "handoff.state",
+      payload: handoffPayload,
+    });
+    this.emitDaemonEvent({
+      type: "cursor_handoff.state",
+      payload: handoffPayload,
+      skipWs: true,
     });
   }
 
@@ -1251,14 +1514,20 @@ export class BlackveilDaemon {
       },
     });
 
+    const abortPayload = {
+      state: "user_aborted",
+      handoff_id: notif.handoff_id,
+      trigger: notif.trigger,
+      started_at: new Date(notif.ts_ms).toISOString(),
+    };
+    this.emitDaemonEvent({
+      type: "handoff.state",
+      payload: abortPayload,
+    });
     this.emitDaemonEvent({
       type: "cursor_handoff.state",
-      payload: {
-        state: "user_aborted",
-        handoff_id: notif.handoff_id,
-        trigger: notif.trigger,
-        started_at: new Date(notif.ts_ms).toISOString(),
-      },
+      payload: abortPayload,
+      skipWs: true,
     });
   }
 
@@ -1298,16 +1567,22 @@ export class BlackveilDaemon {
     ) {
       const prev = this.activeHandoff;
       this.activeHandoff = null;
+      const abortPayload = {
+        state: "user_aborted",
+        handoff_id: resolvedId ?? prev.handoff_id,
+        hwnd: prev.hwnd,
+        expected_pid: prev.expected_pid,
+        reason: params.reason,
+        started_at: prev.started_at,
+      };
+      this.emitDaemonEvent({
+        type: "handoff.state",
+        payload: abortPayload,
+      });
       this.emitDaemonEvent({
         type: "cursor_handoff.state",
-        payload: {
-          state: "user_aborted",
-          handoff_id: resolvedId ?? prev.handoff_id,
-          hwnd: prev.hwnd,
-          expected_pid: prev.expected_pid,
-          reason: params.reason,
-          started_at: prev.started_at,
-        },
+        payload: abortPayload,
+        skipWs: true,
       });
     }
 
@@ -1372,11 +1647,9 @@ export class BlackveilDaemon {
       );
       const revokedApprovalsList = this.approvalManager.revokeAllPending("PANIC_HALT_ACTIVE", now);
       this.traceRepo.markPanicKilled(now);
-      const locksRes = this.db.transaction(() =>
-        this.db.raw.prepare("DELETE FROM file_locks").run(),
-      );
+      const releasedLocksCount = this.fileLockManager.revokeAllLocks();
       revokedApprovals = revokedApprovalsList.length;
-      releasedLocks = locksRes.changes;
+      releasedLocks = releasedLocksCount;
     }
 
     const dirtyRow = this.db.raw
@@ -1470,7 +1743,7 @@ export class BlackveilDaemon {
         uptime_ms: Math.max(0, Date.now() - this.startedAtMs),
         driver_status: this.driverStatus,
         db_status: this.db.isClosed ? "closed" : "ok",
-        ws_clients: 0,
+        ws_clients: this.wsServer.clientCount,
         memory_search_mode: hybridReady ? ("hybrid" as const) : ("fts_only" as const),
         sqlite_vec_loaded: vecStatus.loaded,
         pending_vectors: queueStats.totalUnfinished,
@@ -1597,9 +1870,7 @@ export class BlackveilDaemon {
       );
       const revokedApprovalsList = this.approvalManager.revokeAllPending("PANIC_HALT_ACTIVE", now);
       this.traceRepo.markPanicKilled(now);
-      const locksRes = this.db.transaction(() =>
-        this.db.raw.prepare("DELETE FROM file_locks").run(),
-      );
+      const releasedLocksCount = this.fileLockManager.revokeAllLocks();
 
       let receipt!: PanicReceipt;
       const priorTeardown = this.panicTeardownPromise;
@@ -1624,7 +1895,7 @@ export class BlackveilDaemon {
           now,
           alreadyLatched: {
             revokedApprovals: revokedApprovalsList.length,
-            releasedLocks: locksRes.changes,
+            releasedLocks: releasedLocksCount,
           },
         });
       })();
@@ -1665,6 +1936,15 @@ export class BlackveilDaemon {
         requestId: request.bvContext.requestId,
         summary: `Panic halt cleared; daemon_mode=${this.daemonMode}`,
         meta: { resumed_at: resumedAt, daemon_mode: this.daemonMode },
+      });
+
+      this.emitDaemonEvent({
+        type: "panic.resumed",
+        payload: {
+          daemon_mode: this.daemonMode,
+          resumed: true,
+          resumed_at: resumedAt,
+        },
       });
 
       return buildSuccessEnvelope(request, {
@@ -1710,6 +1990,8 @@ export class BlackveilDaemon {
         summary: `blackveil-driver restarted cleanly (pid=${caps.pid})`,
         meta: { driver_pid: caps.pid, protocol_version: caps.protocol_version },
       });
+
+      this.emitDriverStatus(this.driverStatus, "manual_restart");
 
       return buildSuccessEnvelope(request, {
         daemon_mode: this.daemonMode,
@@ -2671,6 +2953,164 @@ export class BlackveilDaemon {
         local_only_locked: this.localOnlyLocked,
       });
     });
+
+    // 14. Workspaces list (active registered workspaces)
+    this.app.get("/api/v1/workspaces", async (request) => {
+      const workspaces: WorkspaceDto[] = this.workspaceRepo.list().map((ws) => ({
+        id: ws.id,
+        root_path: this.redactor.redactText(ws.rootPath).text,
+        ws_hash_10: ws.wsHash10,
+        name: this.redactor.redactText(ws.name).text,
+        trust_preset: ws.trustPreset,
+        last_sync_hash: ws.lastSyncHash,
+        last_sync_at: ws.lastSyncAt !== null ? new Date(ws.lastSyncAt).toISOString() : null,
+        created_at: new Date(ws.createdAt).toISOString(),
+        updated_at: new Date(ws.updatedAt).toISOString(),
+      }));
+      return buildSuccessEnvelope(request, {
+        workspaces,
+        count: workspaces.length,
+      });
+    });
+
+    // 15. Hardened Loopback Static UI Serving (Phase 5A)
+    this.registerStaticUiRoutes();
+  }
+
+  private registerStaticUiRoutes(): void {
+    const serveStaticUi = async (
+      request: { url: string; method: string },
+      reply: {
+        header: (k: string, v: string) => unknown;
+        code: (status: number) => { send: (body: unknown) => unknown };
+      },
+    ) => {
+      const rawUrlPath = request.url.split("?")[0] ?? "/";
+
+      if (
+        rawUrlPath === "/api" ||
+        rawUrlPath.startsWith("/api/") ||
+        rawUrlPath === "/mcp" ||
+        rawUrlPath.startsWith("/mcp/") ||
+        rawUrlPath === "/ws" ||
+        rawUrlPath.startsWith("/ws/") ||
+        rawUrlPath === "/healthz" ||
+        rawUrlPath === "/auth" ||
+        rawUrlPath.startsWith("/auth/")
+      ) {
+        throw new HttpApiError("NOT_FOUND", `Route not found: ${request.method} ${rawUrlPath}`);
+      }
+
+      if (
+        rawUrlPath.includes("\0") ||
+        rawUrlPath.includes("\\") ||
+        /(?:^|\/)\.\.(?:\/|$)/.test(rawUrlPath) ||
+        /%2e%2e/i.test(rawUrlPath) ||
+        /%00/i.test(rawUrlPath)
+      ) {
+        throw new HttpApiError("VALIDATION_ERROR", "Path traversal rejected");
+      }
+
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(rawUrlPath);
+      } catch {
+        throw new HttpApiError("VALIDATION_ERROR", "Malformed static asset path encoding");
+      }
+
+      if (
+        decodedPath.includes("\0") ||
+        decodedPath.includes("\\") ||
+        decodedPath.split("/").includes("..")
+      ) {
+        throw new HttpApiError("VALIDATION_ERROR", "Path traversal rejected");
+      }
+
+      const lowerDecoded = decodedPath.toLowerCase();
+      if (
+        lowerDecoded === "/api" ||
+        lowerDecoded.startsWith("/api/") ||
+        lowerDecoded === "/mcp" ||
+        lowerDecoded.startsWith("/mcp/") ||
+        lowerDecoded === "/ws" ||
+        lowerDecoded.startsWith("/ws/") ||
+        lowerDecoded === "/healthz" ||
+        lowerDecoded === "/auth" ||
+        lowerDecoded.startsWith("/auth/")
+      ) {
+        throw new HttpApiError("NOT_FOUND", `Route not found: ${request.method} ${rawUrlPath}`);
+      }
+
+      if (!this.webDistDir) {
+        throw new HttpApiError("NOT_FOUND", "Control Center static bundle not found");
+      }
+
+      let realRoot: string;
+      try {
+        realRoot = fsSync.realpathSync.native(this.webDistDir);
+      } catch {
+        throw new HttpApiError("NOT_FOUND", "Control Center static bundle not found");
+      }
+
+      const normalizedRoute = decodedPath === "/" ? "/" : decodedPath.replace(/\/+$/, "") || "/";
+      const isSpaRoute = KNOWN_SPA_ROUTES.has(normalizedRoute);
+
+      const relativeAssetPath = isSpaRoute ? "index.html" : decodedPath.replace(/^\/+/, "");
+      if (relativeAssetPath.length === 0) {
+        throw new HttpApiError("NOT_FOUND", `Route not found: ${request.method} ${rawUrlPath}`);
+      }
+
+      const candidatePath = path.resolve(realRoot, relativeAssetPath);
+      if (!isRealPathInsideRoot(candidatePath, realRoot)) {
+        throw new HttpApiError("BLACKLIST_DENIED", "Static path escapes web/dist root");
+      }
+
+      if (!fsSync.existsSync(candidatePath)) {
+        throw new HttpApiError("NOT_FOUND", `Asset not found: ${decodedPath}`);
+      }
+
+      let realTarget: string;
+      let stat: fsSync.Stats;
+      try {
+        realTarget = fsSync.realpathSync.native(candidatePath);
+        stat = fsSync.statSync(realTarget);
+      } catch {
+        throw new HttpApiError("NOT_FOUND", `Asset not found: ${decodedPath}`);
+      }
+
+      if (!isRealPathInsideRoot(realTarget, realRoot)) {
+        throw new HttpApiError("BLACKLIST_DENIED", "Symlink escapes web/dist root");
+      }
+      if (!stat.isFile()) {
+        throw new HttpApiError("NOT_FOUND", `Asset not found: ${decodedPath}`);
+      }
+
+      const ext = path.extname(realTarget).toLowerCase();
+      const contentType = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
+      const isHtml = ext === ".html";
+
+      reply.header("Content-Security-Policy", buildUiCspHeader(this.boundPort));
+      reply.header("X-Content-Type-Options", "nosniff");
+      reply.header("X-Frame-Options", "DENY");
+      reply.header("Referrer-Policy", "no-referrer");
+      reply.header(
+        "Cache-Control",
+        isHtml
+          ? "no-store"
+          : decodedPath.startsWith("/assets/")
+            ? "public, max-age=31536000, immutable"
+            : "no-store",
+      );
+      reply.header("Content-Type", contentType);
+
+      const body = await fs.readFile(realTarget);
+      return reply.code(200).send(request.method === "HEAD" ? "" : body);
+    };
+
+    for (const spaRoute of KNOWN_SPA_ROUTES) {
+      this.app.get(spaRoute, serveStaticUi);
+    }
+    this.app.get("/*", serveStaticUi);
   }
 
   async getMemoryStatus(): Promise<MemoryStatusDto> {
@@ -2761,6 +3201,7 @@ export class BlackveilDaemon {
     this.mcpServer.dispose();
     this.authService.dispose();
     this.closeSseEventClients();
+    this.wsServer.closeAll(1001, "Daemon shutting down");
     await this.app.close().catch(() => {});
 
     if (this.activeHandoff !== null) {

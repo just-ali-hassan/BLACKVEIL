@@ -42,6 +42,7 @@ export * from "./lock.js";
 export * from "./logging/index.js";
 export * from "./mcp/index.js";
 export * from "./security/acl.js";
+export * from "./ws/index.js";
 
 /**
  * Entrypoint for running `blackveild` as a standalone process (`node dist/index.js`).

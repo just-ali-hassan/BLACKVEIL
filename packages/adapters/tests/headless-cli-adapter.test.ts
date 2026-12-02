@@ -186,7 +186,7 @@ describe("HeadlessCliAdapter (live blackveil-driver.exe Job Object)", () => {
       command: process.execPath,
       args: ["-e", pidScript],
       output_mode: "text",
-      idle_timeout_ms: 400,
+      idle_timeout_ms: 1_500,
       timeout_ms: 10_000,
     });
     const idleAdapter = new HeadlessCliAdapter({
