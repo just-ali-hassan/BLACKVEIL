@@ -55,19 +55,15 @@ async function stageReleaseAssets() {
       `Missing release driver binary at ${driverReleaseSrc}. Run 'pnpm driver:build:release' first.`,
     );
   }
-  const driverPkgDir = path.join(REPO_ROOT, "packages", "driver-win32-x64");
-  const driverPkgBinDir = path.join(driverPkgDir, "bin");
-  const driverPkgExe = path.join(driverPkgBinDir, exeName);
-  await fs.mkdir(driverPkgBinDir, { recursive: true });
-  await fs.copyFile(driverReleaseSrc, driverPkgExe);
+  const cliBinDir = path.join(REPO_ROOT, "packages", "cli", "bin");
+  const cliBinExe = path.join(cliBinDir, exeName);
+  await fs.rm(cliBinDir, { recursive: true, force: true });
+  await fs.mkdir(cliBinDir, { recursive: true });
+  await fs.copyFile(driverReleaseSrc, cliBinExe);
 
-  const driverBuf = await fs.readFile(driverPkgExe);
+  const driverBuf = await fs.readFile(cliBinExe);
   const sha256 = createHash("sha256").update(driverBuf).digest("hex");
-  await fs.writeFile(
-    path.join(driverPkgDir, "SHA256SUMS.txt"),
-    `${sha256}  bin/${exeName}\n`,
-    "utf8",
-  );
+  await fs.writeFile(path.join(cliBinDir, "SHA256SUMS.txt"), `${sha256}  ${exeName}\n`, "utf8");
 }
 
 async function assertVersionLockstep() {
@@ -94,9 +90,9 @@ async function assertVersionLockstep() {
   const mainPkg = JSON.parse(
     await fs.readFile(path.join(REPO_ROOT, "packages", "cli", "package.json"), "utf8"),
   );
-  if (mainPkg.optionalDependencies?.["@blackveil/driver-win32-x64"] !== EXPECTED_VERSION) {
+  if (mainPkg.optionalDependencies?.["@blackveil/driver-win32-x64"] !== undefined) {
     throw new Error(
-      `Expected optionalDependencies["@blackveil/driver-win32-x64"]=${EXPECTED_VERSION} in packages/cli/package.json`,
+      "Unexpected @blackveil/driver-win32-x64 optionalDependency in single-package blackveil-os",
     );
   }
 
@@ -208,15 +204,6 @@ async function runPackAndSmoke(options) {
   let trackedDriverPids = [];
 
   try {
-    const driverPack = await runNpm(
-      ["pack", "--json", "--pack-destination", packDir],
-      path.join(REPO_ROOT, "packages", "driver-win32-x64"),
-    );
-    const driverPackMeta = JSON.parse(driverPack.stdout.trim());
-    const driverTgzName = driverPackMeta?.[0]?.filename;
-    const driverFiles = (driverPackMeta?.[0]?.files ?? []).map((f) => String(f.path));
-    if (!driverTgzName) throw new Error("Failed to pack @blackveil/driver-win32-x64");
-
     const mainPack = await runNpm(
       ["pack", "--json", "--pack-destination", packDir],
       path.join(REPO_ROOT, "packages", "cli"),
@@ -226,23 +213,31 @@ async function runPackAndSmoke(options) {
     const mainFiles = (mainPackMeta?.[0]?.files ?? []).map((f) => String(f.path));
     if (!mainTgzName) throw new Error("Failed to pack blackveil-os");
 
-    for (const [pkgLabel, fileList] of [
-      ["blackveil-os", mainFiles],
-      ["@blackveil/driver-win32-x64", driverFiles],
-    ]) {
-      for (const relPath of fileList) {
-        if (
-          /\.tsbuildinfo$/i.test(relPath) ||
-          /\.map$/i.test(relPath) ||
-          /(?:^|\/)\.env(?:\.|$)/i.test(relPath) ||
-          /(?:^|\/)\.blackveil-dev(?:\/|$)/i.test(relPath)
-        ) {
-          throw new Error(`Forbidden artifact packed inside ${pkgLabel} tarball: ${relPath}`);
-        }
+    for (const relPath of mainFiles) {
+      if (
+        /\.tsbuildinfo$/i.test(relPath) ||
+        /\.map$/i.test(relPath) ||
+        /(?:^|\/)\.env(?:\.|$)/i.test(relPath) ||
+        /(?:^|\/)\.blackveil-dev(?:\/|$)/i.test(relPath)
+      ) {
+        throw new Error(`Forbidden artifact packed inside blackveil-os tarball: ${relPath}`);
       }
     }
 
-    const driverTgz = path.join(packDir, driverTgzName);
+    const exeName = process.platform === "win32" ? "blackveil-driver.exe" : "blackveil-driver";
+    for (const requiredFile of [
+      `bin/${exeName}`,
+      "bin/SHA256SUMS.txt",
+      "dist/index.js",
+      "dist/daemon.js",
+      "dist/migrations/0001_initial.sql",
+      "web/dist/index.html",
+    ]) {
+      if (!mainFiles.includes(requiredFile)) {
+        throw new Error(`Missing required file in blackveil-os tarball: ${requiredFile}`);
+      }
+    }
+
     const mainTgz = path.join(packDir, mainTgzName);
 
     await runNpm(
@@ -254,21 +249,14 @@ async function runPackAndSmoke(options) {
         npmCacheDir,
         "--no-audit",
         "--no-fund",
-        driverTgz,
         mainTgz,
       ],
       workDir,
     );
 
     const installedMainDir = path.join(cleanroom, "node_modules", "blackveil-os");
-    const installedDriverExe = path.join(
-      cleanroom,
-      "node_modules",
-      "@blackveil",
-      "driver-win32-x64",
-      "bin",
-      process.platform === "win32" ? "blackveil-driver.exe" : "blackveil-driver",
-    );
+    const installedDriverExe = path.join(installedMainDir, "bin", exeName);
+    const installedShaSums = path.join(installedMainDir, "bin", "SHA256SUMS.txt");
     const installedPkg = JSON.parse(
       await fs.readFile(path.join(installedMainDir, "package.json"), "utf8"),
     );
@@ -288,6 +276,11 @@ async function runPackAndSmoke(options) {
     if (!fsSync.existsSync(installedDriverExe)) {
       throw new Error(`Bundled driver binary missing in cleanroom install: ${installedDriverExe}`);
     }
+    if (!fsSync.existsSync(installedShaSums)) {
+      throw new Error(
+        `Bundled driver SHA256SUMS.txt missing in cleanroom install: ${installedShaSums}`,
+      );
+    }
     if (!fsSync.existsSync(path.join(installedMainDir, "web", "dist", "index.html"))) {
       throw new Error("Bundled web/dist/index.html missing in cleanroom install");
     }
@@ -301,8 +294,17 @@ async function runPackAndSmoke(options) {
       ".bin",
       process.platform === "win32" ? "blackveil.cmd" : "blackveil",
     );
+    const daemonBinPath = path.join(
+      cleanroom,
+      "node_modules",
+      ".bin",
+      process.platform === "win32" ? "blackveild.cmd" : "blackveild",
+    );
     if (!fsSync.existsSync(binPath)) {
       throw new Error(`Installed blackveil bin missing at ${binPath}`);
+    }
+    if (!fsSync.existsSync(daemonBinPath)) {
+      throw new Error(`Installed blackveild bin missing at ${daemonBinPath}`);
     }
 
     const cleanEnv = {
@@ -346,11 +348,22 @@ async function runPackAndSmoke(options) {
     }
     const driverCheck = docJson.checks.find((c) => c.id === "bundle.driver");
     const webCheck = docJson.checks.find((c) => c.id === "bundle.web_dist");
-    if (driverCheck?.details?.source !== "packaged") {
-      throw new Error(`Expected packaged driver resolution, got: ${JSON.stringify(driverCheck)}`);
+    if (
+      driverCheck?.details?.source !== "packaged" ||
+      driverCheck?.details?.sha256_verified !== true
+    ) {
+      throw new Error(
+        `Expected packaged SHA256-verified driver resolution, got: ${JSON.stringify(driverCheck)}`,
+      );
+    }
+    const resolvedDriverPath = String(driverCheck?.details?.path ?? "");
+    const cleanroomNorm = process.platform === "win32" ? cleanroom.toLowerCase() : cleanroom;
+    const driverPathNorm =
+      process.platform === "win32" ? resolvedDriverPath.toLowerCase() : resolvedDriverPath;
+    if (!driverPathNorm.startsWith(cleanroomNorm)) {
+      throw new Error(`Expected cleanroom driver resolution, got: ${JSON.stringify(driverCheck)}`);
     }
     const resolvedWebDir = String(webCheck?.details?.web_dist_dir ?? "");
-    const cleanroomNorm = process.platform === "win32" ? cleanroom.toLowerCase() : cleanroom;
     const webDirNorm = process.platform === "win32" ? resolvedWebDir.toLowerCase() : resolvedWebDir;
     if (!webDirNorm.startsWith(cleanroomNorm)) {
       throw new Error(`Expected cleanroom web_dist resolution, got: ${JSON.stringify(webCheck)}`);
@@ -390,8 +403,8 @@ async function runPackAndSmoke(options) {
     }
 
     process.stdout.write(
-      `CLEANROOM_SMOKE_OK version=${EXPECTED_VERSION} main=${mainTgzName} driver=${driverTgzName} ` +
-        `doctor_checks=${docJson.summary.pass}/${docJson.summary.total} driver_source=${driverCheck.details.source} orphans=0\n`,
+      `CLEANROOM_SMOKE_OK version=${EXPECTED_VERSION} main=${mainTgzName} ` +
+        `doctor_checks=${docJson.summary.pass}/${docJson.summary.total} driver_source=${driverCheck.details.source} sha256_verified=${driverCheck.details.sha256_verified} orphans=0\n`,
     );
   } finally {
     if (trackedDaemonPid > 0 && isPidAlive(trackedDaemonPid)) {

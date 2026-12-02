@@ -141,8 +141,15 @@ export function verifyPackagedDriverSha256(
     .digest("hex")
     .toLowerCase();
 
-  const shaSumsPath = path.join(packageRootDir, "SHA256SUMS.txt");
-  if (!fsSync.existsSync(shaSumsPath)) {
+  const binDirShaPath = path.join(path.dirname(driverExePath), "SHA256SUMS.txt");
+  const rootShaPath = path.join(packageRootDir, "SHA256SUMS.txt");
+  const shaSumsPath = fsSync.existsSync(binDirShaPath)
+    ? binDirShaPath
+    : fsSync.existsSync(rootShaPath)
+      ? rootShaPath
+      : null;
+
+  if (shaSumsPath === null) {
     return { present: false, verified: false, sha256: actualSha256 };
   }
 
@@ -150,7 +157,14 @@ export function verifyPackagedDriverSha256(
 
   const raw = fsSync.readFileSync(shaSumsPath, "utf8");
   const exeName = path.basename(driverExePath).toLowerCase();
-  const relPath = path.relative(packageRootDir, driverExePath).replace(/\\/g, "/").toLowerCase();
+  const relFromRoot = path
+    .relative(packageRootDir, driverExePath)
+    .replace(/\\/g, "/")
+    .toLowerCase();
+  const relFromShaDir = path
+    .relative(path.dirname(shaSumsPath), driverExePath)
+    .replace(/\\/g, "/")
+    .toLowerCase();
 
   let matchedExpected: string | null = null;
   for (const line of raw.split(/\r?\n/)) {
@@ -159,7 +173,7 @@ export function verifyPackagedDriverSha256(
     const match = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(trimmed);
     if (!match?.[1] || !match[2]) continue;
     const entryTarget = match[2].trim().replace(/\\/g, "/").toLowerCase();
-    if (entryTarget === relPath || entryTarget === exeName) {
+    if (entryTarget === relFromRoot || entryTarget === relFromShaDir || entryTarget === exeName) {
       matchedExpected = match[1].toLowerCase();
       break;
     }
@@ -167,7 +181,7 @@ export function verifyPackagedDriverSha256(
 
   if (!matchedExpected) {
     throw new Error(
-      `SHA256SUMS.txt at '${shaSumsPath}' does not contain a valid digest entry for '${relPath}'`,
+      `SHA256SUMS.txt at '${shaSumsPath}' does not contain a valid digest entry for '${relFromRoot}'`,
     );
   }
 
@@ -348,19 +362,24 @@ export function resolveDriverBinary(
     }
   }
 
-  // 2. Packaged production binary resolved relative to import.meta.url (never process.cwd())
+  // 2. Packaged production binary resolved strictly relative to import.meta.url (never process.cwd())
   const specifier = `@blackveil/driver-${platform}-${arch}/bin/${exeName}`;
-  const resolveFn = options.resolveModuleFn ?? createRequire(import.meta.url).resolve;
   let packagedPath: string | null = null;
   let resolveErrReason: string | null = null;
 
-  try {
-    packagedPath = resolveFn(specifier);
-  } catch (err) {
-    resolveErrReason = err instanceof Error ? err.message : String(err);
+  if (options.resolveModuleFn === undefined) {
     const bundledSibling = path.resolve(moduleDir, "..", "bin", exeName);
     if (fsSync.existsSync(bundledSibling)) {
       packagedPath = bundledSibling;
+    }
+  }
+
+  if (packagedPath === null) {
+    const resolveFn = options.resolveModuleFn ?? createRequire(import.meta.url).resolve;
+    try {
+      packagedPath = resolveFn(specifier);
+    } catch (err) {
+      resolveErrReason = err instanceof Error ? err.message : String(err);
     }
   }
 

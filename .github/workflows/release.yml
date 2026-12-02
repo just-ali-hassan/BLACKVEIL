@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-pack:
+    name: Build, Verify & Pack (Windows 11)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.tag_check.outputs.version }}
+      dist_tag: ${{ steps.tag_check.outputs.dist_tag }}
+      prerelease: ${{ steps.tag_check.outputs.prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Verify tag & version lockstep
+        id: tag_check
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) {
+            throw "Expected tag starting with 'v', got '$tag'"
+          }
+          $ver = $tag.Substring(1)
+          $rootPkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $cliPkg = Get-Content packages/cli/package.json -Raw | ConvertFrom-Json
+          $cargoToml = Get-Content drivers/Cargo.toml -Raw
+
+          if ($rootPkg.version -ne $ver) { throw "package.json version '$($rootPkg.version)' != '$ver'" }
+          if ($cliPkg.version -ne $ver) { throw "packages/cli/package.json version '$($cliPkg.version)' != '$ver'" }
+          if ($cargoToml -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($ver))`"") {
+            throw "drivers/Cargo.toml version != '$ver'"
+          }
+
+          $isPrerelease = $ver.Contains("-")
+          $distTag = if ($isPrerelease) { "next" } else { "latest" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "dist_tag=$distTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: drivers
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build release binaries & packages
+        run: pnpm build
+
+      - name: Run typecheck, lint, and tests
+        run: pnpm check
+
+      - name: Run 50k FTS5 latency benchmark
+        run: pnpm bench:fts5
+
+      - name: Pack release tarball & verify contents
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          npm pack --pack-destination release-artifacts ./packages/cli
+          Copy-Item packages/cli/bin/SHA256SUMS.txt release-artifacts/SHA256SUMS.txt
+
+      - name: Upload release tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tarballs
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  cleanroom-matrix:
+    name: Clean-Room Smoke (Node ${{ matrix.node }})
+    needs: verify-and-pack
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        node: ["22", "24", "26"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          name: release-tarballs
+          path: release-artifacts
+
+      - name: Clean-room global install & doctor --security smoke
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.verify-and-pack.outputs.version }}"
+          $tmp = Join-Path $env:RUNNER_TEMP "bv-cleanroom-$($env:GITHUB_RUN_ID)-node${{ matrix.node }}"
+          $prefix = Join-Path $tmp "prefix"
+          $homeDir = Join-Path $tmp "home"
+          New-Item -ItemType Directory -Force -Path $prefix, $homeDir | Out-Null
+
+          $cliTgz = (Resolve-Path "release-artifacts/blackveil-os-$ver.tgz").Path
+          npm install --prefix $prefix --no-audit --no-fund $cliTgz
+
+          $bin = Join-Path $prefix "node_modules/.bin/blackveil.cmd"
+          $env:BLACKVEIL_HOME = $homeDir
+          & $bin --version
+          & $bin init
+          & $bin up --port 0
+          & $bin doctor --security --json
+          & $bin down
+
+          Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+  publish:
+    name: Publish npm (OIDC Provenance) & GitHub Release
+    needs: [verify-and-pack, cleanroom-matrix]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js 26 (npm OIDC)
+        uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          name: release-tarballs
+          path: release-artifacts
+
+      - name: Publish blackveil-os
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.verify-and-pack.outputs.version }}"
+          $distTag = "${{ needs.verify-and-pack.outputs.dist_tag }}"
+          $cliTgz = (Resolve-Path "release-artifacts/blackveil-os-$ver.tgz").Path
+          npm publish $cliTgz --provenance --access public --tag $distTag
+
+      - name: Generate GitHub build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-artifacts/*.tgz"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $flags = @("--title", "BLACKVEIL $tag", "--generate-notes")
+          if ("${{ needs.verify-and-pack.outputs.prerelease }}" -eq "true") {
+            $flags += "--prerelease"
+          }
+          gh release create $tag release-artifacts/* @flags

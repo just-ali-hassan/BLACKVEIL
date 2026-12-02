@@ -1,7 +1,8 @@
 {
   "name": "@blackveil/driver-win32-x64",
   "version": "1.0.0",
-  "description": "Prebuilt Windows x64 native OS driver (blackveil-driver.exe) for BLACKVEIL",
+  "private": true,
+  "description": "Internal Windows x64 native OS driver staging manifest (bundled inside blackveil-os)",
   "license": "Apache-2.0",
   "os": [
     "win32"
