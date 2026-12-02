@@ -14,8 +14,8 @@
     }
   },
   "bin": {
-    "blackveil": "./dist/index.js",
-    "blackveild": "./dist/daemon.js"
+    "blackveil": "dist/index.js",
+    "blackveild": "dist/daemon.js"
   },
   "files": [
     "dist",
